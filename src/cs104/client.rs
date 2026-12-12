@@ -233,13 +233,20 @@ impl<H: ClientHandler> Client<H> {
             return Ok(());
         }
         let this = Arc::clone(self);
-        tokio::spawn(async move { this.run_forever().await });
+        tokio::spawn(async move {
+            let security = this.security.clone();
+            this.run_forever().await;
+            security.finish().await;
+        });
         Ok(())
     }
 
     /// Stop the client and close the connection.
     pub fn close(&self) {
         self.shutdown.send_replace(true);
+        if !self.started.load(Ordering::Acquire) {
+            self.set_security_dispatcher(None);
+        }
     }
 
     /// Wait until data transfer is active.
@@ -308,7 +315,11 @@ impl<H: ClientHandler> Client<H> {
                 self.option.client_number,
                 stream.peer_info(),
             );
-            if !session.identify().await {
+            let allowed = tokio::select! {
+                _ = shutdown.changed() => return,
+                allowed = session.identify() => allowed,
+            };
+            if !allowed {
                 return;
             }
             session.observe_tls();

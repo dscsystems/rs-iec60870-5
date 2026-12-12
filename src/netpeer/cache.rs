@@ -81,6 +81,22 @@ impl Default for Cache {
     }
 }
 
+impl State {
+    fn expire(&mut self, ttl: Duration) {
+        let now = Utc::now();
+        self.ips.retain(|_, record| within(now, record.last, ttl));
+        self.macs.retain(|_, (_, last)| within(now, *last, ttl));
+    }
+
+    fn remove_ip(&mut self, ip: IpAddr) {
+        if let Some(mac) = self.ips.remove(&ip).and_then(|record| record.mac)
+            && self.macs.get(&mac).is_some_and(|(owner, _)| *owner == ip)
+        {
+            self.macs.remove(&mac);
+        }
+    }
+}
+
 impl Cache {
     /// Construct an empty cache.
     pub fn new(options: CacheOptions) -> Self {
@@ -96,6 +112,7 @@ impl Cache {
         let now = Utc::now();
         let mut state = self.state.lock().unwrap();
         let record = peer_record(&mut state, &self.options, ip, now);
+        record.last = now;
         let previous = record.mac.replace(mac);
         let mut changes = Vec::new();
         if let Some(previous) = previous.filter(|previous| *previous != mac) {
@@ -125,7 +142,9 @@ impl Cache {
             return None;
         }
         let mut state = self.state.lock().unwrap();
-        let record = peer_record(&mut state, &self.options, ip.to_canonical(), Utc::now());
+        let now = Utc::now();
+        let record = peer_record(&mut state, &self.options, ip.to_canonical(), now);
+        record.last = now;
         record
             .cert_fp
             .replace(fingerprint)
@@ -141,24 +160,34 @@ impl Cache {
 
     /// Look up a remembered MAC that has not expired.
     pub fn mac(&self, ip: IpAddr) -> Option<MacAddr> {
-        let state = self.state.lock().unwrap();
-        let record = state.ips.get(&ip.to_canonical())?;
-        within(Utc::now(), record.last, self.options.ttl)
-            .then_some(record.mac)
-            .flatten()
+        let mut state = self.state.lock().unwrap();
+        let ip = ip.to_canonical();
+        let record = state.ips.get(&ip)?;
+        if within(Utc::now(), record.last, self.options.ttl) {
+            return record.mac;
+        }
+        state.remove_ip(ip);
+        None
+    }
+
+    /// Number of unexpired IP addresses, including peers with no known MAC.
+    pub fn len(&self) -> usize {
+        let mut state = self.state.lock().unwrap();
+        state.expire(self.options.ttl);
+        state.ips.len()
+    }
+
+    /// Whether the cache has no unexpired IP addresses.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     /// Save peer history as JSON.
     #[cfg(feature = "serde")]
     pub fn save(&self, writer: impl std::io::Write) -> serde_json::Result<()> {
-        let state = self.state.lock().unwrap();
-        let now = Utc::now();
-        let ips = state
-            .ips
-            .iter()
-            .filter(|(_, peer)| within(now, peer.last, self.options.ttl))
-            .map(|(ip, peer)| (*ip, peer.clone()))
-            .collect();
+        let mut state = self.state.lock().unwrap();
+        state.expire(self.options.ttl);
+        let ips = state.ips.clone();
         drop(state);
         serde_json::to_writer(writer, &Saved { ips })
     }
@@ -226,7 +255,15 @@ fn peer_record<'a>(
     ip: IpAddr,
     now: DateTime<Utc>,
 ) -> &'a mut Record {
-    make_room(&mut state.ips, ip, options.max_entries, |entry| entry.last);
+    if let Some(record) = state.ips.get(&ip) {
+        if !within(now, record.last, options.ttl) {
+            state.remove_ip(ip);
+        }
+    } else if state.ips.len() >= options.max_entries.max(1)
+        && let Some((&oldest, _)) = state.ips.iter().min_by_key(|(_, record)| record.last)
+    {
+        state.remove_ip(oldest);
+    }
     let new = || Record {
         mac: None,
         #[cfg(feature = "serde")]
@@ -235,12 +272,7 @@ fn peer_record<'a>(
         cert_fp: None,
         missing_reported: false,
     };
-    let record = state.ips.entry(ip).or_insert_with(new);
-    if !within(now, record.last, options.ttl) {
-        *record = new();
-    }
-    record.last = now;
-    record
+    state.ips.entry(ip).or_insert_with(new)
 }
 
 /// Get the default process-wide peer history.
@@ -252,6 +284,58 @@ pub fn default_cache() -> Arc<Cache> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_reports_do_not_extend_an_old_identity() {
+        let cache = Cache::default();
+        let ip = "192.0.2.1".parse().unwrap();
+        let mac = MacAddr([2, 1, 0, 0, 0, 1]);
+        cache.observe(ip, mac);
+        cache.observe_certificate(ip, "old".into());
+        let last = Utc::now() - chrono::Duration::hours(1);
+        cache.state.lock().unwrap().ips.get_mut(&ip).unwrap().last = last;
+        assert!(cache.first_missing(ip));
+        assert!(!cache.first_missing(ip));
+        let mut state = cache.state.lock().unwrap();
+        assert_eq!(state.ips[&ip].last, last);
+        let expired = last - chrono::Duration::days(31);
+        state.ips.get_mut(&ip).unwrap().last = expired;
+        state.macs.get_mut(&mac).unwrap().1 = expired;
+        drop(state);
+        assert_eq!(cache.mac(ip), None);
+        assert!(cache.is_empty());
+        assert!(cache.first_missing(ip));
+        assert_eq!(cache.observe_certificate(ip, "new".into()), None);
+        assert!(cache.observe("192.0.2.2".parse().unwrap(), mac).is_empty());
+    }
+
+    #[test]
+    fn evicting_an_ip_removes_its_reverse_mapping() {
+        let cache = Cache::new(CacheOptions {
+            max_entries: 1,
+            ..CacheOptions::default()
+        });
+        let mac = MacAddr([2, 1, 0, 0, 0, 1]);
+        cache.observe("192.0.2.1".parse().unwrap(), mac);
+        assert!(cache.observe("192.0.2.2".parse().unwrap(), mac).is_empty());
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn expired_baselines_are_neither_saved_nor_restored() {
+        let cache = Cache::default();
+        let ip = "192.0.2.1".parse().unwrap();
+        cache.observe(ip, MacAddr([2, 1, 0, 0, 0, 1]));
+        cache.state.lock().unwrap().ips.get_mut(&ip).unwrap().last =
+            Utc::now() - chrono::Duration::days(31);
+        let mut json = Vec::new();
+        cache.save(&mut json).unwrap();
+        assert_eq!(json, br#"{"ips":{}}"#);
+        cache.load(&br#"{"ips":{"192.0.2.1":{"mac":"02:01:00:00:00:01","first":"2000-01-01T00:00:00Z","last":"2000-01-01T00:00:00Z"}}}"#[..]).unwrap();
+        let state = cache.state.lock().unwrap();
+        assert!(state.ips.is_empty() && state.macs.is_empty());
+    }
 
     #[test]
     fn reports_mac_replacement_and_sharing_with_bounded_history() {

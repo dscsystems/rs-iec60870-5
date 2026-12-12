@@ -22,8 +22,7 @@ a test failure. Set `IEC60870_INTEROP_REQUIRED=1` to make missing dependencies
 fail as well; CI does this. The checkout and binaries are git-ignored.
 
 The current parity baseline is go-iecp5 commit
-`fce279b3c32d9d9399bf4db2bcff31e4c0762d43` (2026-11-21). The file peers require
-that revision or newer. The CI workflow pins it for reproducibility.
+`165a3539534335107cfbb4427b36f3c4a7ee1885` (2026-12-11). The CI workflow pins it for reproducibility.
 
 ## What is covered
 

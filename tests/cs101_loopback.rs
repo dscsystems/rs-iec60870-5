@@ -546,6 +546,14 @@ async fn a_full_buffer_reports_send_queue_full() {
     assert_eq!(srv.buffered(), (2, 0));
 
     srv.close();
+    eventually("the server releases its listener", async || {
+        srv.listen_addr().is_none()
+    })
+    .await;
+    eventually("the port is reusable", async || {
+        tokio::net::TcpListener::bind(addr).await.is_ok()
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -584,4 +592,31 @@ async fn single_character_acknowledgements_carry_a_whole_interrogation() {
         cli.close();
         srv.close();
     }
+}
+
+#[tokio::test]
+async fn shared_dispatcher_separates_clients_before_the_link_opens() {
+    use rs_iec60870_5::secevent::{Action, Dispatcher, Event as Observation, Kind, channel_sink};
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let dispatcher = Dispatcher::new(channel_sink(tx), Default::default()).unwrap();
+    for _ in 0..2 {
+        let client = Client::new(
+            Master {
+                log: Arc::default(),
+            },
+            ClientOption::new(),
+        );
+        client.set_security_dispatcher(Some(dispatcher.clone()));
+        client.report_security_event(Observation::new(
+            Kind::LinkUnexpectedAddr,
+            Action::Ignored,
+            "",
+        ));
+        client.close();
+    }
+    dispatcher.close().await;
+    let a = rx.try_recv().unwrap().session_id.unwrap();
+    let b = rx.try_recv().unwrap().session_id.unwrap();
+    assert_ne!(a, b);
+    assert_eq!(dispatcher.stats().aggregated, 0);
 }

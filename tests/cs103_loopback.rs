@@ -412,3 +412,56 @@ async fn sending_before_the_line_is_open_is_refused() {
         Err(rs_iec60870_5::Error::UseClosedConnection)
     );
 }
+
+#[tokio::test]
+async fn shared_dispatcher_separates_clients_before_the_link_opens() {
+    use rs_iec60870_5::secevent::{Action, Dispatcher, Event as Observation, Kind, channel_sink};
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let dispatcher = Dispatcher::new(channel_sink(tx), Default::default()).unwrap();
+    for _ in 0..2 {
+        let client = Client::new(
+            Master {
+                log: Arc::default(),
+            },
+            ClientOption::new(),
+        );
+        client.set_security_dispatcher(Some(dispatcher.clone()));
+        client.report_security_event(Observation::new(
+            Kind::LinkUnexpectedAddr,
+            Action::Ignored,
+            "",
+        ));
+        client.close();
+    }
+    dispatcher.close().await;
+    let a = rx.try_recv().unwrap().session_id.unwrap();
+    let b = rx.try_recv().unwrap().session_id.unwrap();
+    assert_ne!(a, b);
+    assert_eq!(dispatcher.stats().aggregated, 0);
+}
+
+#[tokio::test]
+async fn shutdown_releases_the_listener_even_without_a_peer() {
+    for start in [false, true] {
+        let mut config = cfg(3, false);
+        config.transport = TransportType::TcpServer;
+        config.tcp.address = "127.0.0.1:0".into();
+        let client = Client::new(
+            Master {
+                log: Arc::default(),
+            },
+            ClientOption::new().with_config(config).unwrap(),
+        );
+        client.bind().await.unwrap();
+        let addr = client.listen_addr().unwrap();
+        if start {
+            client.start().unwrap();
+        }
+        client.close();
+        eventually("the listener closes", async || {
+            client.listen_addr().is_none()
+        })
+        .await;
+        let _rebound = tokio::net::TcpListener::bind(addr).await.unwrap();
+    }
+}

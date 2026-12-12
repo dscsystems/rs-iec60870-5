@@ -17,7 +17,7 @@ pub(crate) use inspect::{Decision, Inspector};
 mod kind;
 mod policy;
 
-pub use dispatch::{Dispatcher, Options, Stats};
+pub use dispatch::{Dispatcher, EventCounts, Options, Stats};
 pub use kind::{Category, Kind, KindInfo, Severity};
 pub use policy::{AddressSpace, FunctionPolicy, Limits, Policy, Rate};
 
@@ -137,7 +137,7 @@ pub struct Event {
     pub role: &'static str,
     /// Configured client or server index.
     pub endpoint: usize,
-    /// Process-local session identity.
+    /// Process-local session identity, or endpoint identity outside a session.
     #[cfg_attr(
         feature = "serde",
         serde(rename = "session", skip_serializing_if = "Option::is_none")
@@ -330,20 +330,42 @@ pub fn peer_of(connection: &dyn crate::asdu::Connect) -> PeerInfo {
 }
 
 #[cfg(any(feature = "cs101", feature = "cs104"))]
+struct Registration {
+    dispatcher: Dispatcher,
+    owned: bool,
+}
+
+#[cfg(any(feature = "cs101", feature = "cs104"))]
 #[derive(Default)]
 pub(crate) struct Security {
     enabled: std::sync::atomic::AtomicBool,
+    endpoint_id: std::sync::OnceLock<u64>,
     guard: std::sync::Mutex<guard::Guard>,
-    dispatcher: std::sync::RwLock<Option<Dispatcher>>,
+    dispatcher: std::sync::RwLock<Option<Registration>>,
     policy: std::sync::RwLock<Arc<Policy>>,
 }
 
 #[cfg(any(feature = "cs101", feature = "cs104"))]
 impl Security {
-    pub(crate) fn set_dispatcher(&self, dispatcher: Option<Dispatcher>) {
+    fn replace(&self, next: Option<Registration>) -> Option<Registration> {
         let mut active = self.dispatcher.write().unwrap();
-        *active = dispatcher;
+        let old = std::mem::replace(&mut *active, next);
         self.enabled.store(active.is_some(), Ordering::Release);
+        old
+    }
+
+    pub(crate) fn set_dispatcher(&self, dispatcher: Option<Dispatcher>, owned: bool) {
+        self.replace(dispatcher.map(|dispatcher| Registration { dispatcher, owned }));
+    }
+
+    pub(crate) async fn finish(&self) {
+        if let Some(Registration {
+            dispatcher,
+            owned: true,
+        }) = self.replace(None)
+        {
+            dispatcher.close().await;
+        }
     }
 
     pub(crate) fn set_policy(&self, policy: Policy) {
@@ -358,19 +380,33 @@ impl Security {
         self.enabled.load(Ordering::Acquire)
     }
 
+    pub(crate) fn event_counts(&self) -> EventCounts {
+        self.dispatcher
+            .read()
+            .unwrap()
+            .as_ref()
+            .map_or_else(EventCounts::default, |entry| {
+                entry.dispatcher.event_counts()
+            })
+    }
+
     pub(crate) fn stats(&self) -> Stats {
         self.dispatcher
             .read()
             .unwrap()
             .as_ref()
-            .map_or_else(Stats::default, Dispatcher::stats)
+            .map_or_else(Stats::default, |entry| entry.dispatcher.stats())
     }
 
     pub(crate) fn emit(&self, build: impl FnOnce() -> Event) {
         if self.enabled()
-            && let Some(dispatcher) = self.dispatcher.read().unwrap().as_ref()
+            && let Some(entry) = self.dispatcher.read().unwrap().as_ref()
         {
-            dispatcher.emit(build());
+            let mut event = build();
+            // Keep endpoints separate even when callers supply the same session ID.
+            let source = *self.endpoint_id.get_or_init(next_session_id);
+            event.session_id.get_or_insert(source);
+            entry.dispatcher.enqueue(Some(source), event);
         }
     }
 }
@@ -389,21 +425,26 @@ macro_rules! endpoint_security {
     () => {
         /// Route security events to a shared dispatcher. Pass None to disable delivery.
         pub fn set_security_dispatcher(&self, dispatcher: Option<crate::secevent::Dispatcher>) {
-            self.security.set_dispatcher(dispatcher);
+            self.security.set_dispatcher(dispatcher, false);
         }
 
         /// Send security events to a sink on a bounded dispatcher worker.
         pub fn set_security_sink(&self, sink: impl crate::secevent::Sink) -> std::io::Result<()> {
-            self.set_security_dispatcher(Some(crate::secevent::Dispatcher::new(
-                sink,
-                Default::default(),
-            )?));
+            self.security.set_dispatcher(
+                Some(crate::secevent::Dispatcher::new(sink, Default::default())?),
+                true,
+            );
             Ok(())
         }
 
         /// Apply security settings to subsequent connections.
         pub fn set_security_policy(&self, policy: crate::secevent::Policy) {
             self.security.set_policy(policy);
+        }
+
+        /// Read offered event totals by kind and category across the active dispatcher.
+        pub fn security_event_counts(&self) -> crate::secevent::EventCounts {
+            self.security.event_counts()
         }
 
         /// Read the active dispatcher's counters.

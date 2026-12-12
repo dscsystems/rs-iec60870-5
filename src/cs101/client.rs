@@ -317,13 +317,20 @@ impl<H: ClientHandler> Client<H> {
             .take()
             .ok_or(Error::Config("client already started"))?;
         let this = Arc::clone(self);
-        tokio::spawn(async move { this.run_forever(rx).await });
+        tokio::spawn(async move {
+            let security = this.security.clone();
+            this.run_forever(rx).await;
+            security.finish().await;
+        });
         Ok(())
     }
 
     /// Stop the client and close the line.
     pub fn close(&self) {
         self.shutdown.send_replace(true);
+        if !self.started.load(Ordering::Acquire) {
+            self.set_security_dispatcher(None);
+        }
     }
 
     async fn run_forever(self: Arc<Self>, mut link_req: mpsc::UnboundedReceiver<u8>) {
@@ -392,7 +399,9 @@ impl<H: ClientHandler> Client<H> {
             *self.security_session.lock().unwrap() = Some(session.clone());
 
             self.shared.connected.store(true, Ordering::Release);
-            let err = self.run_link(stream, &mut link_req, &session).await;
+            let err = self
+                .run_link(stream, &mut link_req, &session, &mut shutdown)
+                .await;
             self.shared.connected.store(false, Ordering::Release);
             self.shared.link_active.store(false, Ordering::Release);
             // A new connection starts from an empty queue: anything still
@@ -428,6 +437,7 @@ impl<H: ClientHandler> Client<H> {
         stream: crate::cs101::transport::LinkStream,
         link_req: &mut mpsc::UnboundedReceiver<u8>,
         session: &Session,
+        shutdown: &mut watch::Receiver<bool>,
     ) -> Option<Error> {
         let cfg = &self.option.config;
         let addr_size = cfg.link_addr_size;
@@ -475,7 +485,6 @@ impl<H: ClientHandler> Client<H> {
         link.security = Some(session.clone());
         let mac_watch = session.watch_mac();
         tokio::pin!(mac_watch);
-        let mut shutdown = self.shutdown.subscribe();
         let mut on_connect_called = false;
         let mut fatal: Option<Error> = None;
 

@@ -256,7 +256,11 @@ impl<H: ServerHandler> Server<H> {
         };
 
         let this = Arc::clone(self);
-        tokio::spawn(async move { this.run_forever(transporter).await });
+        tokio::spawn(async move {
+            this.run_forever(transporter).await;
+            this.transporter.lock().unwrap().take();
+            this.security.finish().await;
+        });
         Ok(())
     }
 
@@ -267,6 +271,9 @@ impl<H: ServerHandler> Server<H> {
         cfg.valid()?;
         let t = {
             let mut guard = self.transporter.lock().unwrap();
+            if *self.shutdown.borrow() {
+                return Err(Error::UseClosedConnection);
+            }
             if guard.is_none() {
                 *guard = Some(Arc::new(Transporter::new(cfg).with_security(
                     self.security.clone(),
@@ -283,9 +290,13 @@ impl<H: ServerHandler> Server<H> {
     /// Stop the server and close the line.
     pub fn close(&self) {
         self.shutdown.send_replace(true);
+        if !self.started.load(Ordering::Acquire) {
+            self.transporter.lock().unwrap().take();
+            self.set_security_dispatcher(None);
+        }
     }
 
-    async fn run_forever(self: Arc<Self>, transporter: Arc<Transporter>) {
+    async fn run_forever(self: &Arc<Self>, transporter: Arc<Transporter>) {
         let mut shutdown = self.shutdown.subscribe();
         let serial = self.config.transport == crate::cs101::TransportType::Serial;
 
@@ -342,7 +353,7 @@ impl<H: ServerHandler> Server<H> {
             *self.security_session.lock().unwrap() = Some(session.clone());
 
             self.shared.connected.store(true, Ordering::Release);
-            self.run_link(stream, &session).await;
+            self.run_link(stream, &session, &mut shutdown).await;
             self.shared.connected.store(false, Ordering::Release);
             self.shared.link_active.store(false, Ordering::Release);
             self.handler.on_connection_lost(self.as_connect()).await;
@@ -361,7 +372,12 @@ impl<H: ServerHandler> Server<H> {
         self
     }
 
-    async fn run_link(self: &Arc<Self>, stream: LinkStream, session: &Session) {
+    async fn run_link(
+        self: &Arc<Self>,
+        stream: LinkStream,
+        session: &Session,
+        shutdown: &mut watch::Receiver<bool>,
+    ) {
         let cfg = &self.config;
         let addr_size = cfg.link_addr_size;
 
@@ -407,7 +423,6 @@ impl<H: ServerHandler> Server<H> {
         link.security = Some(session.clone());
         let mac_watch = session.watch_mac();
         tokio::pin!(mac_watch);
-        let mut shutdown = self.shutdown.subscribe();
         let mut tick_at = Instant::now() + cfg.timeout_send_link_msg;
         let mut inspector = crate::secevent::Inspector::default();
 

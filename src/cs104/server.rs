@@ -207,9 +207,11 @@ impl<H: ServerHandler> Server<H> {
 
         let initial_backoff = std::time::Duration::from_millis(5);
         let mut backoff = initial_backoff;
+        let mut tasks = tokio::task::JoinSet::new();
         while !*shutdown.borrow() {
             let accepted = tokio::select! {
                 _ = shutdown.changed() => break,
+                _ = tasks.join_next(), if !tasks.is_empty() => continue,
                 r = listener.accept() => r,
             };
 
@@ -268,12 +270,16 @@ impl<H: ServerHandler> Server<H> {
                 continue;
             };
             let this = Arc::clone(self);
-            tokio::spawn(async move {
+            tasks.spawn(async move {
                 let _admission = admission;
                 this.serve_one(tcp, peer, group, session).await;
             });
         }
 
+        drop(listener);
+        // Session tasks emit their final events while leaving the groups.
+        while tasks.join_next().await.is_some() {}
+        self.security.finish().await;
         self.serving.store(false, Ordering::Release);
         tracing::debug!("server stopped");
         Ok(())
@@ -352,6 +358,9 @@ impl<H: ServerHandler> Server<H> {
     /// Stop serving and close every session.
     pub fn close(&self) {
         self.shutdown.send_replace(true);
+        if !self.serving.load(Ordering::Acquire) {
+            self.set_security_dispatcher(None);
+        }
     }
 }
 
@@ -690,13 +699,20 @@ impl<H: ServerHandler> ServerSpecial<H> {
             return Ok(());
         }
         let this = Arc::clone(self);
-        tokio::spawn(async move { this.run_forever().await });
+        tokio::spawn(async move {
+            let security = this.security.clone();
+            this.run_forever().await;
+            security.finish().await;
+        });
         Ok(())
     }
 
     /// Stop and close the connection.
     pub fn close(&self) {
         self.shutdown.send_replace(true);
+        if !self.started.load(Ordering::Acquire) {
+            self.set_security_dispatcher(None);
+        }
     }
 
     async fn run_forever(self: Arc<Self>) {
@@ -750,7 +766,11 @@ impl<H: ServerHandler> ServerSpecial<H> {
                 self.server_number,
                 stream.peer_info(),
             );
-            if !session.identify().await {
+            let allowed = tokio::select! {
+                _ = shutdown.changed() => return,
+                allowed = session.identify() => allowed,
+            };
+            if !allowed {
                 return;
             }
             session.observe_tls();

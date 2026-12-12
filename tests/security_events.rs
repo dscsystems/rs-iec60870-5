@@ -248,3 +248,58 @@ async fn reports_tls_rejections_and_exposes_the_verified_peer_certificate() {
     server.close();
     timeout(WAIT, task).await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn serve_drains_final_events_before_returning_with_open_peers() {
+    let server = Server::new(Station::default());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    server
+        .set_security_sink(move |e| {
+            let _ = tx.send(e);
+        })
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn({
+        let server = server.clone();
+        async move { server.serve(listener).await.unwrap() }
+    });
+    let _first = TcpStream::connect(addr).await.unwrap();
+    let a = event(&mut rx, Kind::ConnAccepted).await.session_id.unwrap();
+    let _second = TcpStream::connect(addr).await.unwrap();
+    let b = event(&mut rx, Kind::ConnAccepted).await.session_id.unwrap();
+    assert_ne!(a, b);
+    server.close();
+    timeout(WAIT, task).await.unwrap().unwrap();
+    assert!(rx.is_closed());
+    let mut closed = Vec::new();
+    while let Ok(e) = rx.try_recv() {
+        if e.kind == Kind::ConnClosed {
+            closed.push(e.session_id.unwrap());
+        }
+    }
+    closed.sort_unstable();
+    assert_eq!(closed, [a, b]);
+}
+
+#[tokio::test]
+async fn closing_during_reconnect_releases_the_owned_sink() {
+    let option = ClientOption::new()
+        .with_server("127.0.0.1:0")
+        .unwrap()
+        .with_reconnect_interval(Duration::from_secs(3600));
+    let server = rs_iec60870_5::cs104::ServerSpecial::new(Station::default(), option);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    server
+        .set_security_sink(move |e| {
+            let _ = tx.send(e);
+        })
+        .unwrap();
+    server.start().unwrap();
+    event(&mut rx, Kind::ConnDialFailed).await;
+    assert!(!rx.is_closed());
+    server.close();
+    timeout(WAIT, async { while rx.recv().await.is_some() {} })
+        .await
+        .unwrap();
+}
