@@ -435,6 +435,9 @@ impl<H: ServerHandler> Server<H> {
                 frame = rx_frame.recv() => {
                     let Some(frame) = frame else { break };
                     tracing::debug!(?frame, "RX frame");
+                    // Only this loop adds to the handler queue, so room seen
+                    // here is still there when the ASDU is queued.
+                    link.busy = asdu_tx.capacity() == 0;
                     let outcome = link.handle_frame(&frame, &self.shared, cfg).await;
 
                     if outcome.link_became_active {
@@ -448,9 +451,15 @@ impl<H: ServerHandler> Server<H> {
                                 use crate::secevent::Decision;
                                 match inspector.inspect(session, &pack, &raw) {
                                     Decision::Deliver => {
-                                        if asdu_tx.try_send(pack).is_err() {
-                                            session.note(Kind::DosRxBacklog, Action::Disconnected, "ASDU queue is full");
-                                            break;
+                                        match asdu_tx.try_send(pack) {
+                                            Ok(()) => {}
+                                            // Only data that cannot be refused at the link layer
+                                            // (broadcast, SEND/NO REPLY) gets here with no room.
+                                            Err(mpsc::error::TrySendError::Full(pack)) => {
+                                                session.note(Kind::DosRxBacklog, Action::Ignored, "ASDU queue is full");
+                                                tracing::warn!(asdu = %pack, "handlers are busy, dropping unconfirmed ASDU");
+                                            }
+                                            Err(mpsc::error::TrySendError::Closed(_)) => break,
                                         }
                                     }
                                     Decision::Reply(cause) if !pack.is_global() => {
@@ -513,6 +522,8 @@ impl<H: ServerHandler> Connect for Server<H> {
         if !self.is_connected() {
             return Err(Error::UseClosedConnection);
         }
+        // Tell the caller now; the protocol loop could only drop it.
+        a.marshal_binary()?;
         let queue = if self.shared.balanced {
             &self.shared.prim_queue
         } else if a.coa().cause == Cause::PERIODIC || a.coa().cause == Cause::BACKGROUND {
@@ -545,6 +556,8 @@ struct SecondaryState {
     addr_size: u8,
     /// Acknowledge with `E5` where the standard allows it.
     single_char_ack: bool,
+    /// No room for more user data: the handlers have fallen behind.
+    busy: bool,
     /// The FCB expected on the primary's next FCV frame.
     fcb_expected: bool,
     /// The last response sent, retransmitted when a request is repeated.
@@ -568,6 +581,7 @@ impl SecondaryState {
             link_addr: cfg.link_address,
             addr_size: cfg.link_addr_size,
             single_char_ack: cfg.use_single_char_ack,
+            busy: false,
             fcb_expected: true,
             last_resp: None,
             out,
@@ -809,6 +823,14 @@ impl SecondaryState {
             prim_fc::RESET_USER | prim_fc::TEST_LINK => {
                 self.send_link_ack(shared).await;
             }
+            prim_fc::USER_DATA_CONF if self.busy => {
+                // Refuse the data and leave the FCB where it was, so that the
+                // primary's repetition of this frame is taken as new.
+                self.fcb_expected = !self.fcb_expected;
+                tracing::warn!("handlers are busy, answering user data with NACK");
+                let f = self.sec_frame(sec_fc::CONF_NACK, shared.class1_pending());
+                self.write(&f).await;
+            }
             prim_fc::USER_DATA_CONF => {
                 out.asdu = frame.asdu().map(|a| a.to_vec());
                 self.send_link_ack(shared).await;
@@ -1005,6 +1027,22 @@ mod tests {
     // A frame sent to the broadcast address reaches every station on the line.
     // If they all answered, the replies would collide, so IEC 60870-5-2
     // subclass 5.1.1 only defines SEND/NO REPLY there.
+
+    #[tokio::test]
+    async fn a_busy_station_refuses_user_data_and_takes_the_repetition() {
+        let (mut sec, cfg, mut rx) = secondary();
+        let sh = shared();
+        sec.busy = true;
+        let f = primary_frame(prim_fc::USER_DATA_CONF, true, true, 1, vec![1, 2, 3]);
+
+        assert_eq!(sec.handle_frame(&f, &sh, &cfg).await.asdu, None);
+        let raw = rx.try_recv().unwrap();
+        assert_eq!(ControlField::parse(raw[1]).fun, sec_fc::CONF_NACK);
+
+        sec.busy = false;
+        let out = sec.handle_frame(&f, &sh, &cfg).await;
+        assert_eq!(out.asdu, Some(vec![1, 2, 3]), "not mistaken for a repeat");
+    }
 
     #[tokio::test]
     async fn a_broadcast_of_unconfirmed_user_data_is_delivered_but_not_answered() {

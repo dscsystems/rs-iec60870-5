@@ -5,26 +5,35 @@
 //! TCP connection when the line is reached through a terminal server.
 
 use std::io;
+use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::task::JoinSet;
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::cs101::config::{Config, TransportType};
+use crate::cs101::config::{Config, TcpConfig, TransportType};
 use crate::cs101::frame::{Frame, read_frame};
 use crate::error::{Error, Result};
+#[cfg(not(feature = "tls"))]
+use crate::net::TlsServerConfig;
+use crate::net::{Stream, accept_stream, tls_failure_kind};
 use crate::secevent::{Action, Kind, PeerInfo, Security, Session};
 
 enum Inner {
-    Net(crate::net::Stream),
+    Net(Stream),
     #[cfg(feature = "serial")]
     Serial(tokio_serial::SerialStream),
 }
+
+/// How many TLS handshakes a TCP server runs at once.
+const MAX_HANDSHAKES: usize = 8;
 
 /// The byte stream carrying FT1.2 frames.
 pub struct LinkStream {
@@ -80,12 +89,13 @@ impl AsyncWrite for LinkStream {
 ///
 /// With [`TransportType::TcpServer`] the listener is created on first use and
 /// kept open across connections, so a dropped peer is replaced by the next one
-/// without rebinding the port.
+/// without rebinding the port. One connection is served at a time; further ones
+/// are closed. A TLS handshake is completed before its connection is offered,
+/// so a silent peer cannot hold the server.
 pub struct Transporter {
     config: Config,
-    listener: Mutex<Option<Arc<TcpListener>>>,
+    acceptor: Mutex<Option<Arc<Acceptor>>>,
     binding: tokio::sync::Mutex<()>,
-    slot: Arc<Semaphore>,
     security: Option<(Arc<Security>, &'static str, &'static str, usize)>,
 }
 
@@ -94,9 +104,8 @@ impl Transporter {
     pub fn new(config: Config) -> Transporter {
         Transporter {
             config,
-            listener: Mutex::new(None),
+            acceptor: Mutex::new(None),
             binding: tokio::sync::Mutex::new(()),
-            slot: Arc::new(Semaphore::new(1)),
             security: None,
         }
     }
@@ -116,11 +125,7 @@ impl Transporter {
     ///
     /// Useful when the configured address used port 0.
     pub fn listen_addr(&self) -> Option<std::net::SocketAddr> {
-        self.listener
-            .lock()
-            .unwrap()
-            .as_ref()
-            .and_then(|l| l.local_addr().ok())
+        self.acceptor.lock().unwrap().as_ref().and_then(|a| a.addr)
     }
 
     /// Bind the TCP listener, without waiting for a peer.
@@ -133,12 +138,31 @@ impl Transporter {
             return Ok(());
         }
         let _binding = self.binding.lock().await;
-        if self.listener.lock().unwrap().is_some() {
+        if self.acceptor.lock().unwrap().is_some() {
             return Ok(());
         }
         let l = TcpListener::bind(&self.config.tcp.address).await?;
         tracing::debug!(local = ?l.local_addr().ok(), "FT1.2 TCP listener bound");
-        *self.listener.lock().unwrap() = Some(Arc::new(l));
+        let addr = l.local_addr().ok();
+        let busy = Arc::new(AtomicBool::new(false));
+        let (ready, connections) = mpsc::channel(1);
+        let listener: SharedListener = Arc::new(std::sync::Mutex::new(Some(l)));
+        let task = tokio::spawn(accept_loop(
+            Arc::clone(&listener),
+            Offer {
+                ready,
+                busy: Arc::clone(&busy),
+                security: self.security.clone(),
+            },
+            self.config.tcp.clone(),
+        ));
+        *self.acceptor.lock().unwrap() = Some(Arc::new(Acceptor {
+            addr,
+            connections: tokio::sync::Mutex::new(connections),
+            busy,
+            listener,
+            task,
+        }));
         Ok(())
     }
 
@@ -228,83 +252,158 @@ impl Transporter {
 
     async fn open_tcp_server(&self) -> Result<(LinkStream, String)> {
         self.bind().await?;
-
-        let permit = Arc::clone(&self.slot)
-            .acquire_owned()
+        let acceptor = self.acceptor.lock().unwrap().as_ref().unwrap().clone();
+        let (stream, peer) = acceptor
+            .connections
+            .lock()
             .await
-            .expect("the transport slot is never closed");
-        let listener = self.listener.lock().unwrap().as_ref().unwrap().clone();
-        let (tcp, peer) = listener.accept().await?;
-        let security = self.security.clone();
-        let reject = tokio::spawn(async move {
-            let _permit = permit;
-            let initial_backoff = Duration::from_millis(5);
-            let mut backoff = initial_backoff;
-            loop {
-                let peer = match listener.accept().await {
-                    Ok((_, peer)) => {
-                        backoff = initial_backoff;
-                        peer
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "FT1.2 accept failed");
-                        tokio::time::sleep(backoff).await;
-                        backoff = (backoff * 2).min(Duration::from_secs(1));
-                        continue;
-                    }
-                };
-                if let Some((security, protocol, role, endpoint)) = &security {
-                    let peer = PeerInfo {
-                        network: "tcp",
-                        addr: Some(peer),
-                        ..PeerInfo::default()
-                    };
-                    Session::new(security.clone(), protocol, role, *endpoint, peer).note(
-                        Kind::ConnRejectedBusy,
-                        Action::Rejected,
-                        "FT1.2 transport already has a peer",
-                    );
-                }
-                tracing::debug!(%peer, "FT1.2 transport already has a peer");
-            }
-        });
-        let active = ActivePeer { reject };
-
-        #[cfg(feature = "tls")]
-        let tls = self.config.tcp.tls_server.as_ref();
-        #[cfg(not(feature = "tls"))]
-        let tls = None;
-        let deadline = self
-            .config
-            .tcp
-            .connect_timeout
-            .unwrap_or(crate::cs101::config::DEFAULT_TCP_CONNECT_TIMEOUT);
-        let stream = match tokio::time::timeout(deadline, crate::net::accept_stream(tcp, tls)).await
-        {
-            Ok(Ok(stream)) => stream,
-            Ok(Err(error)) if tls.is_some() => {
-                return Err(crate::net::tls_transport_error(
-                    crate::net::tls_failure_kind(&error),
-                    error,
-                ));
-            }
-            Ok(Err(error)) => return Err(error),
-            Err(_) => {
-                let error = io::Error::new(io::ErrorKind::TimedOut, "FT1.2 TLS handshake timeout");
-                return Err(crate::net::tls_transport_error(
-                    Kind::TlsHandshakeTo,
-                    error.into(),
-                ));
-            }
-        };
+            .recv()
+            .await
+            .ok_or(Error::UseClosedConnection)?;
+        acceptor.busy.store(true, Ordering::Release);
 
         Ok((
             LinkStream {
                 inner: Inner::Net(stream),
-                _listener: Some(active),
+                _listener: Some(ActivePeer {
+                    busy: Arc::clone(&acceptor.busy),
+                }),
             },
             format!("tcp-listen (peer {peer})"),
         ))
+    }
+}
+
+/// The listener of a TCP server transport and the task serving it.
+struct Acceptor {
+    addr: Option<SocketAddr>,
+    connections: tokio::sync::Mutex<mpsc::Receiver<(Stream, SocketAddr)>>,
+    /// Set while a connection is being served.
+    busy: Arc<AtomicBool>,
+    /// Shared with the task, so that dropping the acceptor frees the port at
+    /// once rather than when the aborted task next runs.
+    listener: SharedListener,
+    task: tokio::task::JoinHandle<()>,
+}
+
+type SharedListener = Arc<std::sync::Mutex<Option<TcpListener>>>;
+
+impl Drop for Acceptor {
+    fn drop(&mut self) {
+        self.listener.lock().unwrap().take();
+        // Also drops the handshakes still running.
+        self.task.abort();
+    }
+}
+
+/// What it takes to hand an accepted connection to [`Transporter::open`], or to
+/// turn it away.
+#[derive(Clone)]
+struct Offer {
+    ready: mpsc::Sender<(Stream, SocketAddr)>,
+    busy: Arc<AtomicBool>,
+    security: Option<(Arc<Security>, &'static str, &'static str, usize)>,
+}
+
+impl Offer {
+    fn report(&self, peer: SocketAddr, kind: Kind, detail: &str) {
+        if let Some((security, protocol, role, endpoint)) = &self.security {
+            let peer = PeerInfo {
+                network: "tcp",
+                addr: Some(peer),
+                ..PeerInfo::default()
+            };
+            Session::new(security.clone(), protocol, role, *endpoint, peer).note(
+                kind,
+                Action::Rejected,
+                detail,
+            );
+        }
+    }
+
+    fn turn_away(&self, peer: SocketAddr) {
+        self.report(
+            peer,
+            Kind::ConnRejectedBusy,
+            "FT1.2 transport already has a peer",
+        );
+        tracing::debug!(%peer, "FT1.2 transport already has a peer");
+    }
+
+    /// Queue the connection, or close it when another is already waiting.
+    fn offer(&self, stream: Stream, peer: SocketAddr) {
+        if self.busy.load(Ordering::Acquire) || self.ready.try_send((stream, peer)).is_err() {
+            self.turn_away(peer);
+        }
+    }
+}
+
+async fn accept_loop(listener: SharedListener, offer: Offer, config: TcpConfig) {
+    #[cfg(feature = "tls")]
+    let tls = config.tls_server.clone();
+    #[cfg(not(feature = "tls"))]
+    let tls: Option<TlsServerConfig> = None;
+    let deadline = config
+        .connect_timeout
+        .unwrap_or(crate::cs101::config::DEFAULT_TCP_CONNECT_TIMEOUT);
+
+    let slots = Arc::new(Semaphore::new(MAX_HANDSHAKES));
+    let mut handshakes = JoinSet::new();
+    let initial_backoff = Duration::from_millis(5);
+    let mut backoff = initial_backoff;
+
+    loop {
+        let accepted = tokio::select! {
+            _ = handshakes.join_next(), if !handshakes.is_empty() => continue,
+            accepted = std::future::poll_fn(|cx| match &*listener.lock().unwrap() {
+                Some(listener) => listener.poll_accept(cx).map(Some),
+                None => Poll::Ready(None),
+            }) => accepted,
+        };
+        let Some(accepted) = accepted else { return };
+        let (tcp, peer) = match accepted {
+            Ok(accepted) => {
+                backoff = initial_backoff;
+                accepted
+            }
+            Err(error) => {
+                tracing::warn!(%error, "FT1.2 accept failed");
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(1));
+                continue;
+            }
+        };
+        if offer.busy.load(Ordering::Acquire) {
+            offer.turn_away(peer);
+            continue;
+        }
+        if tls.is_none() {
+            match accept_stream(tcp, None).await {
+                Ok(stream) => offer.offer(stream, peer),
+                Err(error) => tracing::warn!(%peer, %error, "FT1.2 connection dropped"),
+            }
+            continue;
+        }
+        let Ok(slot) = Arc::clone(&slots).try_acquire_owned() else {
+            tracing::warn!(%peer, "too many TLS handshakes, connection dropped");
+            continue;
+        };
+        let offer = offer.clone();
+        let tls = tls.clone();
+        handshakes.spawn(async move {
+            let _slot = slot;
+            match tokio::time::timeout(deadline, accept_stream(tcp, tls.as_ref())).await {
+                Ok(Ok(stream)) => offer.offer(stream, peer),
+                Ok(Err(error)) => {
+                    offer.report(peer, tls_failure_kind(&error), &error.to_string());
+                    tracing::warn!(%peer, %error, "FT1.2 TLS handshake failed");
+                }
+                Err(_) => {
+                    offer.report(peer, Kind::TlsHandshakeTo, "FT1.2 TLS handshake timeout");
+                    tracing::warn!(%peer, "FT1.2 TLS handshake timeout");
+                }
+            }
+        });
     }
 }
 
@@ -374,13 +473,14 @@ pub(crate) async fn write_frames(
     let _ = tokio::time::timeout(deadline, writer.shutdown()).await;
 }
 
+/// Marks the transport free again when the connection it served is dropped.
 struct ActivePeer {
-    reject: tokio::task::JoinHandle<()>,
+    busy: Arc<AtomicBool>,
 }
 
 impl Drop for ActivePeer {
     fn drop(&mut self) {
-        self.reject.abort();
+        self.busy.store(false, Ordering::Release);
     }
 }
 
@@ -412,7 +512,6 @@ impl LinkStream {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cs101::config::TcpConfig;
 
     #[tokio::test]
     async fn the_tcp_server_transport_binds_once_and_serves_successive_peers() {

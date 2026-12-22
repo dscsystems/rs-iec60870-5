@@ -216,6 +216,8 @@ struct Shared {
 impl Shared {
     /// Queue an ASDU, reporting when the queue is full.
     fn enqueue(&self, asdu: Asdu, addr: u8) -> Result<()> {
+        // Tell the caller now; the protocol loop could only drop it.
+        asdu.marshal_binary()?;
         let mut q = self.queue.lock().unwrap();
         if q.len() >= self.max_queue {
             return Err(Error::SendQueueFull);

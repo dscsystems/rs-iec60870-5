@@ -83,13 +83,17 @@
 //!   codecs.
 //! * Disturbance data transfer (ASDU 23 to 31), the 103 equivalent of file
 //!   transfer.
-//! * The secondary (device) side; this module is a master only.
+//!
+//! A [`Server`] plays the protection device; see [`ServerHandler`] and
+//! [`Device`].
 
 mod asdu;
 mod client;
 mod config;
 mod elements;
 mod handler;
+mod monitor;
+mod server;
 
 pub use asdu::{
     ASDU_SIZE_MAX, Asdu, Cause, GLOBAL_COMMON_ADDR, GeneralCommandInfo, IDENTIFIER_SIZE,
@@ -105,6 +109,8 @@ pub use elements::{
     parse_cp32time2a_tag,
 };
 pub use handler::{ClientHandler, Link};
+pub use monitor::{MEASURANDS_I_MAX, MEASURANDS_II_MAX};
+pub use server::{DEFAULT_SERVER_RECONNECT_INTERVAL, Device, Server, ServerConfig, ServerHandler};
 
 // The 103 link layer is the FT1.2 procedure of 101, so its transport and
 // serial settings are shared rather than duplicated.

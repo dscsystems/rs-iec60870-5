@@ -162,6 +162,10 @@ backing — a directory on disk, a database. `read` and `delete` return
 `Error::FileNotFound` for an unknown file, which the sender turns into a
 negative acknowledgement carrying `FileError::UNEXPECTED_NAME_OF_FILE`.
 
+A master may delete files only after `set_allow_delete(true)` on the sender.
+It is off by default, and the refusal is a negative acknowledgement with
+`Error::FileDeleteDisabled`.
+
 A `Receiver` built with `Receiver::without_store()` reports completed files
 only through the file handler.
 
@@ -172,6 +176,9 @@ only through the file handler.
 | `FileNotFound` | the store has no such file, or the outstation refused it with a negative FRQ |
 | `NoTransfer` | an ASDU arrived for a transfer that is not running, or naming a section that does not exist |
 | `TransferBusy` | a second transfer was requested while one is running |
+| `FileRefused` | the outstation refused a transfer in progress; the receiver is free again |
+| `FileDeleteDisabled` | a delete was asked of a sender that does not allow it |
+| `FileTooLarge` | the file is longer than the length-of-file field can carry |
 | `FileChecksum` | a section or file checksum did not match. The receiver sends a negative acknowledgement |
 | `FileServiceUnsupported` | an ASDU of the other direction, or `F_SC_NB_1` |
 

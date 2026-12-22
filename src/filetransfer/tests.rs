@@ -638,6 +638,19 @@ async fn deleting_a_file_clears_a_transfer_of_that_file() {
         .unwrap();
     assert!(sender.in_progress());
 
+    s_link.take();
+    sender
+        .handle(&s_link, &select(crate::asdu::ScqAction::DELETE_FILE))
+        .await
+        .unwrap();
+    assert!(
+        src.read(IOA, NOF).await.is_ok(),
+        "deleting is off by default"
+    );
+    let refusal = s_link.take()[0].get_ack_file_or_section().unwrap();
+    assert_eq!(refusal.afq.action, crate::asdu::AfqAction::NEG_ACK_FILE);
+
+    sender.set_allow_delete(true);
     sender
         .handle(&s_link, &select(crate::asdu::ScqAction::DELETE_FILE))
         .await
@@ -833,4 +846,74 @@ async fn the_segment_size_never_exceeds_what_the_parameters_allow() {
             a.marshal_binary().expect("segment must encode");
         }
     }
+}
+
+#[tokio::test]
+async fn a_file_needing_more_than_255_sections_gets_larger_ones() {
+    let data = parts(300);
+    let (sender, s_link, receiver, r_link, dst) = pair(data.clone());
+    sender.set_section_size(1);
+
+    receiver.request_file(&r_link, CA, IOA, NOF).await.unwrap();
+    pump(&sender, &s_link, &receiver, &r_link).await;
+
+    assert_eq!(dst.read(IOA, NOF).await.unwrap(), data);
+}
+
+#[tokio::test]
+async fn a_directory_over_several_asdus_is_delivered_once() {
+    let src = Arc::new(MemStore::new());
+    for ioa in 1..=100 {
+        src.insert(ioa, NOF, vec![1]);
+    }
+    let sender = Sender::new(src);
+    let receiver = Receiver::without_store();
+    let (s_link, r_link) = (Recorder::default(), Recorder::default());
+    let listings = Arc::new(Mutex::new(Vec::new()));
+    let seen = listings.clone();
+    receiver.set_directory_handler(Box::new(move |_, dir| {
+        seen.lock().unwrap().push(dir.len());
+    }));
+
+    receiver.request_directory(&r_link, CA).await.unwrap();
+    pump(&sender, &s_link, &receiver, &r_link).await;
+
+    assert_eq!(*listings.lock().unwrap(), [100]);
+}
+
+#[tokio::test]
+async fn a_refusal_of_any_kind_frees_the_receiver() {
+    let (_, _, receiver, r_link, _) = pair(parts(10));
+    let coa = CauseOfTransmission::new(Cause::FILE_TRANSFER);
+
+    receiver.request_file(&r_link, CA, IOA, NOF).await.unwrap();
+    let neg = Asdu::ack_file_or_section(
+        PARAMS_WIDE,
+        coa,
+        CA,
+        crate::asdu::AckFileOrSectionInfo {
+            ioa: IOA,
+            nof: NOF,
+            nos: 0,
+            afq: crate::asdu::AckFileOrSectionQualifier {
+                action: crate::asdu::AfqAction::NEG_ACK_FILE,
+                error: crate::asdu::FileError::UNEXPECTED_SERVICE,
+            },
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        receiver.handle(&r_link, &neg).await,
+        Err(Error::FileRefused)
+    );
+    assert!(!receiver.in_progress());
+
+    receiver.request_file(&r_link, CA, IOA, NOF).await.unwrap();
+    let mirrored = r_link
+        .take()
+        .pop()
+        .unwrap()
+        .reply_mirror(Cause::UNKNOWN_TYPE_ID);
+    assert!(receiver.handle(&r_link, &mirrored).await.is_err());
+    assert!(!receiver.in_progress());
 }

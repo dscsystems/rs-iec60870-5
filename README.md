@@ -19,7 +19,7 @@ rs-iec60870-5 = "0.6"
 | [`asdu`] | Application layer shared by 101 and 104: ASDU encoding and decoding for the standard type identifications, causes of transmission, quality descriptors and time tags |
 | [`cs104`] | IEC 60870-5-104 master and controlled station over TCP/IP, optionally TLS |
 | [`cs101`] | IEC 60870-5-101 primary and secondary station over serial FT1.2, unbalanced (multi-drop) and balanced |
-| [`cs103`] | IEC 60870-5-103 master for protection equipment |
+| [`cs103`] | IEC 60870-5-103 master and device for protection equipment |
 | [`filetransfer`] | The file transfer procedures (types 120–126) on any endpoint: fetching disturbance records and the like |
 | [`secevent`] | Structured security events, asynchronous sinks, and opt-in endpoint policy |
 | [`netpeer`] | On-link MAC resolution and shared peer identity history |
@@ -259,7 +259,7 @@ cargo run -p cs104-explorer -- 127.0.0.1:2404
 |---------|---------|--------|
 | `cs104` | yes | IEC 60870-5-104 over TCP/IP |
 | `cs101` | yes | IEC 60870-5-101 over FT1.2 |
-| `cs103` | yes | IEC 60870-5-103 master (implies `cs101`) |
+| `cs103` | yes | IEC 60870-5-103 master and device (implies `cs101`) |
 | `filetransfer` | yes | the file transfer procedures (types 120–126) on any endpoint |
 | `serial` | no | real serial ports via `tokio-serial`; without it, 101 and 103 still work over their TCP transports |
 | `tls` | no | TLS via `tokio-rustls` (the `ring` provider), for the `tls://` endpoints and TLS listeners |
@@ -293,10 +293,13 @@ with correct per-station FCB tracking, class 1/2 buffering, ACD and DFC
 signalling and multi-drop round-robin polling; balanced mode with both stations
 transmitting spontaneously. Serial, TCP dial-out and TCP listen transports.
 
-**cs103.** Master only: automatic link initialization (status, reset of the
+**cs103.** Master: automatic link initialization (status, reset of the
 communication unit), identification collection, automatic time synchronization
 and general interrogation, cyclic measurand polling with event fetch on ACD,
-general commands with RII-matched acknowledgements, multi-drop.
+general commands with RII-matched acknowledgements, multi-drop. Device
+(secondary): the identification message after a reset, events and measurands
+buffered for class 1/2 polling, general interrogation, general commands and time
+synchronization.
 
 ## Not implemented
 
@@ -307,14 +310,14 @@ general commands with RII-matched acknowledgements, multi-drop.
   reach the handler, which decides how to confirm and execute them. The S/E bit
   is available as `QualifierOfCommand::in_select`.
 * cs103: the generic services (structured GIN/GDD/GID codecs), disturbance data
-  transfer (ASDU 23–31), and the secondary (device) side.
+  transfer (ASDU 23–31).
 
 ## Interoperability
 
 Verified against [`go-iecp5`](https://github.com/riclolsen/go-iecp5) in every
 direction the two libraries can be paired — this crate's 104 master against the
-Go outstation and vice versa, the same for 101, and both 103 masters driven
-against a shared simulated relay. The tests assert per-information-object
+Go outstation and vice versa, the same for 101 and 103; both 103 masters are
+also driven against a shared simulated relay. The tests assert per-information-object
 equality, including CP56Time2a round-trips, SQ sequences, quality bits and the
 sign extension of the 7-bit step position and 13-bit measurand fields. See
 [`tests/interop/README.md`](tests/interop/README.md); they skip cleanly when Go

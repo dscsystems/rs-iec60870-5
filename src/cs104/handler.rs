@@ -166,7 +166,7 @@ pub trait ClientHandler: Send + Sync + 'static {
         Ok(())
     }
 
-    /// `C_TS_NA_1` confirmations.
+    /// `C_TS_NA_1` and `C_TS_TA_1` confirmations.
     async fn test_command(&self, conn: &dyn Connect, pack: &Asdu) -> Result<()> {
         let (_, _) = (conn, pack);
         Ok(())
@@ -334,6 +334,15 @@ impl<H: ServerHandler> ServerDispatcher<H> {
                     }
                 }
             }
+            TypeId::C_TS_TA_1 => {
+                let ok = cause == Cause::ACTIVATION;
+                if self.precheck_header(conn, pack, ok).await? {
+                    let (ioa, ..) = pack.get_test_command_cp56time2a()?;
+                    if self.precheck_ioa(conn, pack, ioa).await? {
+                        conn.send(pack.reply_mirror(Cause::ACTIVATION_CON)).await?;
+                    }
+                }
+            }
             TypeId::C_RP_NA_1 => {
                 let ok = cause == Cause::ACTIVATION;
                 if self.precheck_header(conn, pack, ok).await? {
@@ -385,7 +394,7 @@ impl<H: ClientHandler> Dispatcher for ClientDispatcher<H> {
             TypeId::C_CI_NA_1 => self.handler.counter_interrogation(c, &pack).await,
             TypeId::C_RD_NA_1 => self.handler.read(c, &pack).await,
             TypeId::C_CS_NA_1 => self.handler.clock_sync(c, &pack).await,
-            TypeId::C_TS_NA_1 => self.handler.test_command(c, &pack).await,
+            TypeId::C_TS_NA_1 | TypeId::C_TS_TA_1 => self.handler.test_command(c, &pack).await,
             TypeId::C_RP_NA_1 => self.handler.reset_process(c, &pack).await,
             TypeId::C_CD_NA_1 => self.handler.delay_acquisition(c, &pack).await,
             _ => self.handler.asdu(c, &pack).await,

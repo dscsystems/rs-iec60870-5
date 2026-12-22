@@ -3,11 +3,10 @@
 
 //! IEC 60870-5-103 interoperability against `github.com/riclolsen/go-iecp5`.
 //!
-//! Both implementations are masters only, so there is no client/server pairing
-//! to test. Instead the **same simulated protection device** is driven by each
-//! master in turn, and the two runs are compared: the device must see the same
-//! link procedure, and each master must decode the device's replies to the same
-//! values.
+//! The **same simulated protection device** is driven by each master in turn,
+//! and the two runs are compared: the device must see the same link procedure,
+//! and each master must decode the device's replies to the same values. Then
+//! each implementation's device is driven by the other's master.
 //!
 //! The test skips when the Go toolchain or the go-iecp5 checkout is missing.
 
@@ -20,8 +19,9 @@ use tokio::sync::Mutex;
 
 use rs_iec60870_5::cs101::{TcpConfig, TransportType};
 use rs_iec60870_5::cs103::{
-    Asdu, Client, ClientHandler, ClientOption, Config, Dco, IdentificationInfo, Link,
-    MeasurandsInfo, TypeId, fun, inf,
+    Asdu, Client, ClientHandler, ClientOption, Config, Dco, Device, Dpi, GeneralCommandInfo,
+    IdentificationInfo, Link, Measurand, MeasurandsInfo, Server, ServerConfig, ServerHandler,
+    TimeTaggedInfo, TypeId, fun, inf,
 };
 
 mod common;
@@ -97,7 +97,7 @@ impl ClientHandler for Master {
         &self,
         _l: &dyn Link,
         pack: &Asdu,
-        info: rs_iec60870_5::cs103::TimeTaggedInfo,
+        info: TimeTaggedInfo,
     ) -> rs_iec60870_5::Result<()> {
         if pack.coa == rs_iec60870_5::cs103::Cause::COMMAND_ACK_POS {
             self.log.command_acks.lock().await.push(info.sin);
@@ -333,5 +333,181 @@ async fn both_masters_drive_the_device_through_the_same_procedure() {
     })
     .await;
 
+    go.kill().await;
+}
+
+/// The protection device this crate plays for the Go master.
+#[derive(Default)]
+struct Relay {
+    commands: Arc<Mutex<Vec<GeneralCommandInfo>>>,
+    clock_syncs: Arc<Mutex<Vec<chrono::DateTime<chrono::Utc>>>>,
+}
+
+#[async_trait::async_trait]
+impl ServerHandler for Relay {
+    async fn interrogation(
+        &self,
+        _: &dyn Device,
+        _: u8,
+    ) -> rs_iec60870_5::Result<Vec<TimeTaggedInfo>> {
+        Ok(vec![TimeTaggedInfo {
+            fun: fun::OVERCURRENT_PROTECTION,
+            inf: inf::AUTO_RECLOSER_ACTIVE,
+            dpi: Dpi::Off,
+            time: Some(chrono::Utc::now()),
+            ..Default::default()
+        }])
+    }
+
+    async fn command(&self, _: &dyn Device, cmd: GeneralCommandInfo) -> rs_iec60870_5::Result<()> {
+        self.commands.lock().await.push(cmd);
+        Ok(())
+    }
+
+    async fn time_sync(
+        &self,
+        _: &dyn Device,
+        time: chrono::DateTime<chrono::Utc>,
+    ) -> rs_iec60870_5::Result<()> {
+        self.clock_syncs.lock().await.push(time);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn the_go_master_drives_a_rust_device() {
+    let Some(bins) = go_bins() else { return };
+
+    let relay = Relay::default();
+    let commands = Arc::clone(&relay.commands);
+    let clock_syncs = Arc::clone(&relay.clock_syncs);
+    let server = Server::new(
+        relay,
+        ServerConfig {
+            transport: TransportType::TcpServer,
+            tcp: TcpConfig {
+                address: "127.0.0.1:0".into(),
+                ..Default::default()
+            },
+            link_address: DEVICE,
+            identification: IdentificationInfo {
+                fun: fun::OVERCURRENT_PROTECTION,
+                ascii: "RSRELAY".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    server.bind().await.unwrap();
+    let addr = server.listen_addr().unwrap().to_string();
+    server.start().unwrap();
+    let cyclic = tokio::spawn({
+        let server = Arc::clone(&server);
+        async move {
+            loop {
+                if server.is_link_active() {
+                    let _ = server.send_measurands(
+                        TypeId::MEASURANDS_I,
+                        &MeasurandsInfo {
+                            fun: fun::OVERCURRENT_PROTECTION,
+                            inf: inf::MEASURAND_I,
+                            values: vec![Measurand::from_f64(0.5), Measurand::from_f64(-0.25)],
+                        },
+                    );
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    });
+
+    let go = GoPeer::spawn(&bins.join("go103cli"), &[&addr]).await;
+    go.wait("the script to finish", |v| v["event"] == "done")
+        .await;
+
+    let id = go
+        .wait("the identification", |v| v["event"] == "identification")
+        .await;
+    assert_eq!(id["ascii"], "RSRELAY");
+    let meas = go
+        .wait("the measurands", |v| v["event"] == "measurands")
+        .await;
+    assert_eq!(meas["values"], serde_json::json!([0.5, -0.25]));
+    let ack = go
+        .wait("the command acknowledgement", |v| {
+            v["event"] == "time_tagged" && v["cause"] == 20
+        })
+        .await;
+    assert_eq!(ack["sin"], 42);
+    go.wait("GI termination 7", |v| {
+        v["event"] == "gi_termination" && v["scn"] == 7
+    })
+    .await;
+    go.wait("the interrogation reply", |v| {
+        v["event"] == "time_tagged" && v["cause"] == 9
+    })
+    .await;
+    assert_eq!(commands.lock().await[0].rii, 42);
+    assert_eq!(clock_syncs.lock().await.len(), 1);
+
+    go.kill().await;
+    cyclic.abort();
+    server.close();
+}
+
+#[tokio::test]
+async fn the_rust_master_drives_a_go_device() {
+    let Some(bins) = go_bins() else { return };
+
+    let go = GoPeer::spawn(&bins.join("go103srv"), &[]).await;
+    let cfg = Config {
+        transport: TransportType::TcpClient,
+        tcp: TcpConfig {
+            address: go.wait_ready().await,
+            ..Default::default()
+        },
+        link_address: DEVICE,
+        timeout_send_link_msg: Duration::from_millis(20),
+        ..Default::default()
+    };
+    let log = Arc::new(Log::default());
+    let cli = Client::new(
+        Master {
+            log: Arc::clone(&log),
+        },
+        ClientOption::new().with_config(cfg).unwrap(),
+    );
+    cli.start().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), cli.wait_link_active())
+        .await
+        .expect("the link never became active");
+    go.wait("the time sync", |v| v["event"] == "time_sync")
+        .await;
+    cli.general_command(
+        DEVICE,
+        fun::OVERCURRENT_PROTECTION,
+        inf::AUTO_RECLOSER_ACTIVE,
+        Dco::On,
+        42,
+    )
+    .unwrap();
+    go.wait("the command", |v| v["event"] == "command" && v["rii"] == 42)
+        .await;
+
+    common::eventually("the replies of the Go device", async || {
+        log.command_acks.lock().await.contains(&42)
+            && !log.gi_terminations.lock().await.is_empty()
+            && !log.measurands.lock().await.is_empty()
+    })
+    .await;
+    assert_eq!(log.identifications.lock().await[0].ascii, "GORELAY");
+    let values: Vec<f64> = log.measurands.lock().await[0]
+        .values
+        .iter()
+        .map(|m| m.f64())
+        .collect();
+    assert_eq!(values, [0.5, -0.25]);
+
+    cli.close();
     go.kill().await;
 }

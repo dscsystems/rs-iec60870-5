@@ -22,7 +22,7 @@ a test failure. Set `IEC60870_INTEROP_REQUIRED=1` to make missing dependencies
 fail as well; CI does this. The checkout and binaries are git-ignored.
 
 The current parity baseline is go-iecp5 commit
-`165a3539534335107cfbb4427b36f3c4a7ee1885` (2026-12-11). The CI workflow pins it for reproducibility.
+`8c4c3e4fe5d4f266cc22c75047623d38fea8597b` (2026-12-22). The CI workflow pins it for reproducibility.
 
 ## What is covered
 
@@ -30,21 +30,19 @@ The current parity baseline is go-iecp5 commit
 |------|-----------|
 | `interop_go_iecp5` | this crate's 104 master ↔ the Go controlled station, and this crate's 104 controlled station ↔ the Go master |
 | `interop_go_iecp5_cs101` | this crate's 101 primary ↔ the Go secondary, and this crate's 101 secondary ↔ the Go primary |
-| `interop_go_iecp5_cs103` | both 103 masters driven against the same simulated relay |
+| `interop_go_iecp5_cs103` | this crate's 103 master ↔ the Go device, the Go master ↔ this crate's device, and both masters driven against the same simulated relay |
 | `interop_lib60870` | 104 client/server exchanges with lib60870-C; file downloads with both lib60870 and Go; all seven file codecs compared with lib60870; 101 primary/secondary exchanges through PTYs on Unix with `serial` enabled |
+| `interop_iec104` | 104 client against, and 104 controlled station driven by, the four reference stacks of [otfabric/iec104-interop](https://github.com/otfabric/iec104-interop) (lib60870-C, OpenMUC j60870, wendy512/go-iecp5, cB-Sigma/iec60870), run as Docker images |
 
 The 101 and 103 peers run over the TCP encapsulation transport, so the full
 FT1.2 procedure — link initialization, FCB tracking, class 1/2 polling, ACD
 signalling and duplicate detection — is exercised without serial hardware.
 
-IEC 60870-5-103 defines a master side only in both implementations, so there is
-no client/server pairing to test. Instead `tests/common/relay.rs` simulates a
-protection device, each master is driven against it in turn, and the two runs
-are compared: the device must observe the same link procedure and the same
-control-direction ASDUs, and both masters must decode the device's replies to
-the same values.
+For 103, `tests/common/relay.rs` additionally simulates a protection device and
+drives each master against it in turn. The two runs are compared: the device
+must observe the same link procedure and the same control-direction ASDUs, and
+both masters must decode the device's replies to the same values.
 
-| `interop_iec104` | 104 client against, and 104 controlled station driven by, the four reference stacks of [otfabric/iec104-interop](https://github.com/otfabric/iec104-interop) (lib60870-C, OpenMUC j60870, wendy512/go-iecp5, cB-Sigma/iec60870), run as Docker images |
 
 ## Running them
 
@@ -67,7 +65,8 @@ tests/interop/
     ├── gocli/         104 master
     ├── go101srv/      101 secondary station
     ├── go101cli/      101 primary station
-    └── go103cli/      103 master
+    ├── go103cli/      103 master
+    └── go103srv/      103 device
 ```
 
 The Go module resolves go-iecp5 through a `replace` directive pointing at the

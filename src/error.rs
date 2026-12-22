@@ -105,6 +105,35 @@ pub enum Error {
     #[error("filetransfer: unsupported service")]
     FileServiceUnsupported,
 
+    /// The controlled station rejected the file transfer request.
+    #[error("filetransfer: refused by the controlled station")]
+    FileRefused,
+
+    /// A delete request reached a sender that was not told to allow it.
+    #[error("filetransfer: deleting files is not enabled")]
+    FileDeleteDisabled,
+
+    /// A file longer than the protocol can describe.
+    #[error("filetransfer: file too large")]
+    FileTooLarge,
+
+    // -- IEC 60870-5-103 ---------------------------------------------------
+    /// A measurands ASDU was given no values, or more than its type carries.
+    #[error("cs103: number of measurands out of range")]
+    MeasurandCount,
+
+    /// A measurand value does not fit in 13 bits.
+    #[error("cs103: measurand does not fit in 13 bits")]
+    MeasurandRange,
+
+    /// The identification text or octets do not fit ASDU 5.
+    #[error("cs103: identification takes up to 8 ASCII characters and 4 octets")]
+    Identification,
+
+    /// A device does not carry out the command it was sent.
+    #[error("cs103: command refused")]
+    CommandRefused,
+
     // -- link and transport layers ----------------------------------------
     /// The connection is closed or was never established.
     #[error("use of closed connection")]

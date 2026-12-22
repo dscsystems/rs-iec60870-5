@@ -366,7 +366,9 @@ pub(crate) async fn connect_endpoint(
     let connect = async {
         let tcp = TcpStream::connect(&endpoint.host).await?;
         tcp.set_nodelay(true)?;
-        if !endpoint.tls {
+        // "tcp" is also what a bare host:port becomes. A configured TLS
+        // client must not be dropped there and the link left in cleartext.
+        if !endpoint.tls && tls.is_none() {
             return Ok(Stream::from_tcp(tcp));
         }
         handshaking = true;

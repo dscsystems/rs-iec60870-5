@@ -226,7 +226,7 @@ pub struct Asdu {
 }
 
 /// The variable structure qualifier used by the single-object 103 messages.
-fn vsq_one() -> VariableStruct {
+pub(super) fn vsq_one() -> VariableStruct {
     VariableStruct {
         number: 1,
         is_sequence: true,

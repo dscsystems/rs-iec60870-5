@@ -117,7 +117,8 @@ impl ClientOption {
         self
     }
 
-    /// Set the TLS client configuration used by the `tls://` schemes.
+    /// Set the TLS client configuration. It makes the connection TLS whatever
+    /// the scheme of the server address, `tcp://` included.
     #[cfg(feature = "tls")]
     pub fn with_tls(mut self, tls: TlsClientConfig) -> Self {
         self.tls = Some(tls);
@@ -348,7 +349,7 @@ impl<H: ClientHandler> Client<H> {
             *self.conn.write().unwrap() = None;
             tracing::debug!(%endpoint, "disconnected");
 
-            if *shutdown.borrow() {
+            if *shutdown.borrow() || !self.option.auto_reconnect {
                 return;
             }
             // Jittered 500-1000 ms pause, so a server that rejects connections
@@ -463,9 +464,19 @@ impl<H: ClientHandler> Client<H> {
             .await
     }
 
-    /// Send `C_TS_NA_1`: a test command.
+    /// Send the IEC 60870-5-104 test command, `C_TS_TA_1`, tagged with the
+    /// current time.
+    ///
+    /// The untagged `C_TS_NA_1` of IEC 60870-5-101 is outside the 104 profile;
+    /// for a peer that only knows it, send [`Asdu::test_command`].
     pub async fn test_command(&self, coa: CauseOfTransmission, ca: CommonAddr) -> Result<()> {
-        self.send(Asdu::test_command(self.params(), coa, ca)?).await
+        self.send(Asdu::test_command_cp56time2a(
+            self.params(),
+            coa,
+            ca,
+            Utc::now(),
+        )?)
+        .await
     }
 
     /// Request start of data transfer on the current connection.

@@ -18,6 +18,9 @@ fn transfer() -> CauseOfTransmission {
     CauseOfTransmission::new(Cause::FILE_TRANSFER)
 }
 
+/// Bounds a directory listing whose last entry never comes.
+const MAX_DIRECTORY_ENTRIES: usize = 10_000;
+
 /// Called with each completed file.
 pub type FileHandler = Box<dyn Fn(Entry, Vec<u8>) + Send + Sync>;
 /// Called with each received directory listing.
@@ -106,6 +109,8 @@ pub struct Receiver {
     store: Option<Arc<dyn Store>>,
     auto_accept: Mutex<bool>,
     active: Mutex<Option<Active>>,
+    /// The entries of a requested listing received so far.
+    directory: Mutex<Vec<DirectoryInfo>>,
     on_file: Mutex<Option<FileHandler>>,
     on_directory: Mutex<Option<DirectoryHandler>>,
 }
@@ -127,6 +132,7 @@ impl Receiver {
             store,
             auto_accept: Mutex::new(true),
             active: Mutex::new(None),
+            directory: Mutex::new(Vec::new()),
             on_file: Mutex::new(None),
             on_directory: Mutex::new(None),
         }
@@ -147,6 +153,9 @@ impl Receiver {
     }
 
     /// Set the callback invoked with each received directory listing.
+    ///
+    /// A requested listing that spans several ASDUs is delivered once, when
+    /// the entry flagged as the last one arrives.
     pub fn set_directory_handler(&self, f: DirectoryHandler) {
         *self.on_directory.lock().unwrap() = Some(f);
     }
@@ -163,6 +172,7 @@ impl Receiver {
 
     /// Call the directory of `ca`: `F_SC_NA_1` with the default qualifier.
     pub async fn request_directory(&self, conn: &dyn Connect, ca: CommonAddr) -> Result<()> {
+        self.directory.lock().unwrap().clear();
         super::send(
             conn,
             Asdu::call_or_select_file(
@@ -282,23 +292,65 @@ impl Receiver {
 
     fn step(&self, params: Params, a: &Asdu) -> Reply {
         match a.type_id() {
-            TypeId::F_DR_TA_1 => match a.get_file_directory() {
-                Ok(dir) => Reply {
-                    directory: Some((a.common_addr(), dir)),
-                    ..Default::default()
-                },
-                Err(e) => Reply::failed(e),
-            },
+            TypeId::F_DR_TA_1 => self.on_directory_part(a),
             TypeId::F_FR_NA_1 => self.on_file_ready(params, a),
             TypeId::F_SR_NA_1 => self.on_section_ready(params, a),
             TypeId::F_SG_NA_1 => self.on_segment(a),
             TypeId::F_LS_NA_1 => self.on_last_section_or_segment(params, a),
             // Control-direction ASDUs: this component produces them, a
             // controlling station does not receive them.
-            TypeId::F_SC_NA_1 if a.coa().is_negative => self.on_refused(a),
-            TypeId::F_AF_NA_1 | TypeId::F_SC_NA_1 => Reply::failed(Error::FileServiceUnsupported),
+            // Our own request mirrored back as refused or not understood.
+            TypeId::F_SC_NA_1 if a.coa().is_negative || (44..=47).contains(&a.coa().cause.0) => {
+                self.on_refused(a)
+            }
+            TypeId::F_AF_NA_1 => self.on_negative_ack(a),
+            TypeId::F_SC_NA_1 => Reply::failed(Error::FileServiceUnsupported),
             _ => Reply::nothing(),
         }
+    }
+
+    fn on_directory_part(&self, a: &Asdu) -> Reply {
+        let mut dir = match a.get_file_directory() {
+            Ok(d) => d,
+            Err(e) => return Reply::failed(e),
+        };
+        if a.coa().cause == Cause::REQUEST {
+            let mut listing = self.directory.lock().unwrap();
+            let last = dir.last().is_some_and(|d| d.sof.is_last_file_of_directory);
+            listing.append(&mut dir);
+            if !last && listing.len() < MAX_DIRECTORY_ENTRIES {
+                return Reply::nothing();
+            }
+            dir = std::mem::take(&mut *listing);
+        }
+        Reply {
+            directory: Some((a.common_addr(), dir)),
+            ..Default::default()
+        }
+    }
+
+    /// `F_AF_NA_1` is ours to send; received, it can only be the controlled
+    /// station's refusal of a request.
+    fn on_negative_ack(&self, a: &Asdu) -> Reply {
+        let Ok(ack) = a.get_ack_file_or_section() else {
+            return Reply::failed(Error::FileServiceUnsupported);
+        };
+        let mut active = self.active.lock().unwrap();
+        let refused = matches!(
+            ack.afq.action,
+            AfqAction::NEG_ACK_FILE | AfqAction::NEG_ACK_SECTION
+        ) && active
+            .as_ref()
+            .is_some_and(|t| t.nof == ack.nof && t.ca == a.common_addr());
+        if !refused {
+            return Reply::failed(Error::FileServiceUnsupported);
+        }
+        *active = None;
+        Reply::failed(if ack.afq.error == FileError::UNEXPECTED_NAME_OF_FILE {
+            Error::FileNotFound
+        } else {
+            Error::FileRefused
+        })
     }
 
     fn on_file_ready(&self, params: Params, a: &Asdu) -> Reply {

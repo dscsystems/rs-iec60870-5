@@ -23,6 +23,7 @@ see [`asdu`](asdu.md), [`cs104`](cs104.md), [`cs101`](cs101.md) and
 | A master on a serial line | `cs101::Client` |
 | An outstation on a serial line | `cs101::Server` |
 | A master for protection relays | `cs103::Client` |
+| A protection device | `cs103::Server` |
 | 101 or 103 through a terminal server | the same, with `Config::transport = TcpClient`/`TcpServer` |
 | Only encoding and decoding, no I/O | `asdu` alone — turn off the transport features |
 
@@ -356,7 +357,8 @@ raise it on a slow multi-drop one.
 ## 9. TLS
 
 Enable the `tls` feature. For 104, use a `tls://` endpoint and supply a rustls
-configuration:
+configuration (a configuration given with `with_tls` applies whatever the
+scheme, `tcp://` included):
 
 ```rust,ignore
 use std::sync::Arc;
@@ -418,8 +420,8 @@ rather than stdout — `examples/cs104_explorer` does exactly that.
   `TcpServer`, the other `TcpClient`, and the whole FT1.2 procedure —
   initialization, FCB, class polling, ACD — runs unchanged. `Server::bind`
   makes `listen_addr()` observable before the first connection.
-* **103 devices**: the module is a master only, so drive it against a simulated
-  relay. `tests/common/relay.rs` is a working one.
+* **103**: loop a `cs103::Client` against a `cs103::Server`, or drive a master
+  against the simulated relay in `tests/common/relay.rs`.
 * **Third-party interop**: OpenMUC j60870, QTester104, or any
   104 test set at the default parameters.
 

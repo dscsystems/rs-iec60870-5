@@ -3,8 +3,10 @@
 
 //! The controlled station (outstation) side of a monitor-direction transfer.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::asdu::LENGTH_OF_FILE_MAX;
 use crate::asdu::{
     AckFileOrSectionInfo, AckFileOrSectionQualifier, AfqAction, Asdu, CallOrSelectFileInfo, Cause,
     CauseOfTransmission, CommonAddr, Connect, DirectoryInfo, FileError, FileReadyInfo, InfoObjAddr,
@@ -16,6 +18,9 @@ use crate::filetransfer::store::{Store, is_file_asdu, split_sections};
 
 /// The default number of octets per section.
 pub const DEFAULT_SECTION_SIZE: usize = 4096;
+
+/// A section is named by one octet, and section 0 is not used.
+const MAX_SECTIONS: usize = 255;
 
 fn transfer() -> CauseOfTransmission {
     CauseOfTransmission::new(Cause::FILE_TRANSFER)
@@ -125,6 +130,7 @@ pub struct Sender {
     store: Arc<dyn Store>,
     section_size: Mutex<usize>,
     active: Mutex<Option<Active>>,
+    allow_delete: AtomicBool,
 }
 
 impl Sender {
@@ -134,6 +140,7 @@ impl Sender {
             store,
             section_size: Mutex::new(DEFAULT_SECTION_SIZE),
             active: Mutex::new(None),
+            allow_delete: AtomicBool::new(false),
         }
     }
 
@@ -146,6 +153,15 @@ impl Sender {
         if n > 0 {
             *self.section_size.lock().unwrap() = n;
         }
+    }
+
+    /// Let the controlling station delete files from the store (`F_SC_NA_1`
+    /// with the delete-file qualifier).
+    ///
+    /// Off by default: a delete request is answered with a negative
+    /// acknowledgement.
+    pub fn set_allow_delete(&self, allow: bool) {
+        self.allow_delete.store(allow, Ordering::Release);
     }
 
     /// Whether a transfer is currently running.
@@ -170,6 +186,9 @@ impl Sender {
         nof: NameOfFile,
     ) -> Result<()> {
         let data = self.store.read(ioa, nof).await?;
+        if data.len() > LENGTH_OF_FILE_MAX as usize {
+            return Err(Error::FileTooLarge);
+        }
         super::send(
             conn,
             Asdu::file_ready(
@@ -275,7 +294,14 @@ impl Sender {
                         return Self::section_ready(params, t).into();
                     }
                 }
-                let data = match self.store.read(req.ioa, req.nof).await {
+                let read = self.store.read(req.ioa, req.nof).await.and_then(|d| {
+                    if d.len() > LENGTH_OF_FILE_MAX as usize {
+                        Err(Error::FileTooLarge)
+                    } else {
+                        Ok(d)
+                    }
+                });
+                let data = match read {
                     Ok(d) => d,
                     Err(e) => {
                         return Reply::send_and_fail(
@@ -284,7 +310,10 @@ impl Sender {
                         );
                     }
                 };
-                let section_size = *self.section_size.lock().unwrap();
+                // Larger sections than configured when the file would
+                // otherwise need more of them than can be numbered.
+                let section_size =
+                    (*self.section_size.lock().unwrap()).max(data.len().div_ceil(MAX_SECTIONS));
                 let mut active = self.active.lock().unwrap();
                 let t = active.insert(Active {
                     ca,
@@ -346,6 +375,16 @@ impl Sender {
             }
 
             ScqAction::DELETE_FILE => {
+                if !self.allow_delete.load(Ordering::Acquire) {
+                    return self.neg_ack_reply(
+                        params,
+                        ca,
+                        &req,
+                        AfqAction::NEG_ACK_FILE,
+                        FileError::UNEXPECTED_SERVICE,
+                        Error::FileDeleteDisabled,
+                    );
+                }
                 if let Err(e) = self.store.delete(req.ioa, req.nof).await {
                     return self.neg_ack_reply(
                         params,

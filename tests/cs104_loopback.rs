@@ -787,3 +787,111 @@ async fn a_broadcast_with_no_started_master_reports_it() {
         "the data went nowhere, and the caller must be able to tell"
     );
 }
+
+#[tokio::test]
+async fn the_test_command_is_c_ts_ta_1_and_is_confirmed() {
+    #[derive(Default)]
+    struct Confirmations(Arc<Mutex<Vec<(TypeId, Cause)>>>);
+
+    #[async_trait::async_trait]
+    impl ClientHandler for Confirmations {
+        async fn test_command(&self, _: &dyn Connect, pack: &Asdu) -> rs_iec60870_5::Result<()> {
+            self.0.lock().await.push((pack.type_id(), pack.coa().cause));
+            Ok(())
+        }
+    }
+    struct Station;
+    impl ServerHandler for Station {}
+
+    let server = Server::new(Station);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let serving = tokio::spawn({
+        let server = server.clone();
+        async move { server.serve(listener).await }
+    });
+
+    let handler = Confirmations::default();
+    let seen = handler.0.clone();
+    let client = Client::new(
+        handler,
+        ClientOption::new()
+            .with_server(&addr)
+            .unwrap()
+            .with_auto_reconnect(false),
+    );
+    client.start().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), client.wait_active())
+        .await
+        .unwrap();
+    client
+        .test_command(CauseOfTransmission::new(Cause::ACTIVATION), 1)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while seen.lock().await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        *seen.lock().await,
+        [(TypeId::C_TS_TA_1, Cause::ACTIVATION_CON)]
+    );
+
+    client.close();
+    server.close();
+    serving.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_client_without_auto_reconnect_does_not_dial_again() {
+    struct Quiet;
+    impl ClientHandler for Quiet {}
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let client = Client::new(
+        Quiet,
+        ClientOption::new()
+            .with_server(&addr)
+            .unwrap()
+            .with_auto_reconnect(false),
+    );
+    client.start().unwrap();
+    drop(listener.accept().await.unwrap());
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1500), listener.accept())
+            .await
+            .is_err(),
+        "a lost connection was redialled"
+    );
+}
+
+#[tokio::test]
+async fn a_dial_out_station_without_auto_reconnect_does_not_dial_again() {
+    struct Quiet;
+    impl ServerHandler for Quiet {}
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let station = rs_iec60870_5::cs104::ServerSpecial::new(
+        Quiet,
+        ClientOption::new()
+            .with_server(&addr)
+            .unwrap()
+            .with_auto_reconnect(false),
+    );
+    station.start().unwrap();
+    drop(listener.accept().await.unwrap());
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1500), listener.accept())
+            .await
+            .is_err(),
+        "a lost connection was redialled"
+    );
+    station.close();
+}

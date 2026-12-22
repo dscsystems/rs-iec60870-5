@@ -79,13 +79,19 @@ pub const CP16TIME2A_SIZE: usize = 2;
 /// Encode an instant as a 7-octet CP56Time2a tag in the given zone.
 ///
 /// A `None` instant encodes as all-zero octets with the IV (invalid) bit set,
-/// which is how the standard signals "no valid time".
+/// which is how the standard signals "no valid time". So does an instant outside
+/// the years 2000 to 2099 that the format can carry.
 pub fn cp56time2a(t: Option<DateTime<Utc>>, zone: TimeZone) -> [u8; CP56TIME2A_SIZE] {
     let Some(t) = t else {
         // IV bit set in the minutes octet marks the tag invalid.
         return [0, 0, 0x80, 0, 0, 0, 0];
     };
     let (year, month, day, dow, hour, min, sec, milli) = zone.parts(t);
+    // The tag holds a year within the century only, so another century would
+    // read back as a wrong date.
+    if !(2000..=2099).contains(&year) {
+        return [0, 0, 0x80, 0, 0, 0, 0];
+    }
     let msec = milli + sec * 1000;
     [
         msec as u8,
@@ -95,7 +101,7 @@ pub fn cp56time2a(t: Option<DateTime<Utc>>, zone: TimeZone) -> [u8; CP56TIME2A_S
         hour as u8 | if zone.is_dst(t) { 0x80 } else { 0 },
         ((dow as u8) << 5) | (day as u8),
         month as u8,
-        (year - 2000).rem_euclid(100) as u8,
+        (year - 2000) as u8,
     ]
 }
 

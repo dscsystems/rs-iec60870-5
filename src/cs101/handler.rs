@@ -206,7 +206,7 @@ pub(crate) async fn dispatch_client<H: ClientHandler>(
         TypeId::C_IC_NA_1 => handler.interrogation(conn, pack).await,
         TypeId::C_CI_NA_1 => handler.counter_interrogation(conn, pack).await,
         TypeId::C_RD_NA_1 => handler.read(conn, pack).await,
-        TypeId::C_TS_NA_1 => handler.test_command(conn, pack).await,
+        TypeId::C_TS_NA_1 | TypeId::C_TS_TA_1 => handler.test_command(conn, pack).await,
         TypeId::C_CS_NA_1 => handler.clock_sync(conn, pack).await,
         TypeId::C_RP_NA_1 => handler.reset_process(conn, pack).await,
         TypeId::C_CD_NA_1 => handler.delay_acquisition(conn, pack).await,

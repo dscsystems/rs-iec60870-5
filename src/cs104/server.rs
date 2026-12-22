@@ -481,7 +481,7 @@ impl<H: ServerHandler> Server<H> {
                 // Only a connection that is merely behind is worth waiting
                 // for; the retry runs with the lock released.
                 Route::Refused(c, Error::BufferFull) => {
-                    send_waiting(c.as_ref(), a.clone(), timeout).await
+                    send_waiting_active(&c, a.clone(), timeout).await
                 }
                 Route::Refused(_, e) | Route::Lost(e) => Err(e),
             });
@@ -530,13 +530,32 @@ async fn send_waiting<C: Connect + ?Sized>(
         match conn.send(a.clone()).await {
             // Anything other than a full buffer — a closed connection, a
             // malformed ASDU — will not be fixed by waiting.
-            Err(Error::BufferFull) => {}
+            Err(Error::BufferFull | Error::SendQueueFull) => {}
             other => return other,
         }
         if tokio::time::Instant::now() >= deadline {
             return Err(Error::BufferFull);
         }
         tokio::time::sleep(RETRY.min(deadline - tokio::time::Instant::now())).await;
+    }
+}
+
+/// [`send_waiting`] for a broadcast: a master that stops data transfer while
+/// we wait is owed nothing.
+async fn send_waiting_active(
+    conn: &Arc<Connection>,
+    a: Asdu,
+    timeout: std::time::Duration,
+) -> Result<()> {
+    let stopped = async {
+        while conn.is_active() {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = stopped => Ok(()),
+        result = send_waiting(conn.as_ref(), a, timeout) => result,
     }
 }
 
@@ -794,7 +813,7 @@ impl<H: ServerHandler> ServerSpecial<H> {
             .await;
 
             *self.conn.lock().unwrap() = None;
-            if *shutdown.borrow() {
+            if *shutdown.borrow() || !self.option.auto_reconnect() {
                 return;
             }
             tokio::select! {

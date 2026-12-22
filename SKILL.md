@@ -1,13 +1,13 @@
 ---
 name: rs-iec60870-5
-description: Build IEC 60870-5-104 (TCP), IEC 60870-5-101 (serial) and IEC 60870-5-103 (protection relays) SCADA/telecontrol masters and outstations in Rust with the rs-iec60870-5 crate. Use when implementing an IEC 104 client/server, an IEC 101 primary/secondary station, an IEC 103 relay master, a protocol gateway, an RTU simulator, or when parsing/sending ASDUs (single points, measured values, commands, interrogation).
+description: Build IEC 60870-5-104 (TCP), IEC 60870-5-101 (serial) and IEC 60870-5-103 (protection relays) SCADA/telecontrol masters and outstations in Rust with the rs-iec60870-5 crate. Use when implementing an IEC 104 client/server, an IEC 101 primary/secondary station, an IEC 103 relay master or protection device, a protocol gateway, an RTU simulator, or when parsing/sending ASDUs (single points, measured values, commands, interrogation).
 ---
 
 # Building IEC 60870-5-104/101/103 apps with rs-iec60870-5
 
 Crate: `rs-iec60870-5` (Rust ≥ 1.85, edition 2024, async on Tokio).
 Modules: `asdu` (101/104 application layer), `cs104` (TCP), `cs101` (serial),
-`cs103` (protection relays, master only).
+`cs103` (protection relays, both master and device).
 Detailed docs: `docs/asdu.md`, `docs/cs104.md`, `docs/cs101.md`,
 `docs/cs103.md`, `docs/guide.md`.
 
@@ -32,6 +32,7 @@ ports; `tls`; `serde`. The `asdu` layer is always built.
 | Master on a serial line (RS-232/485) | `cs101::Client` |
 | Outstation on a serial line | `cs101::Server` |
 | Master for protection relays | `cs103::Client` |
+| Protection device | `cs103::Server` (see `docs/cs103.md`, "The device side") |
 | 101/103 through a terminal server | same endpoints with `cfg.transport = TransportType::TcpClient`/`TcpServer` |
 
 Vocabulary: master = controlling station = client; outstation = RTU = slave =
@@ -334,7 +335,7 @@ services codecs, disturbance data, the device side.
   other `TcpClient`. The full FT1.2 procedure runs unchanged.
   `cs101::Server::bind()` makes `listen_addr()` observable before the first
   connection.
-- 103 devices: master only, so drive it against a simulated relay;
+- 103: loop `cs103::Client` against `cs103::Server`, or a simulated relay;
   `tests/common/relay.rs` is a working one.
 - Read `tests/cs104_loopback.rs`, `tests/cs101_loopback.rs` and
   `tests/cs103_loopback.rs` as recipes.

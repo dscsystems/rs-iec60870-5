@@ -303,3 +303,70 @@ async fn closing_during_reconnect_releases_the_owned_sink() {
         .await
         .unwrap();
 }
+
+#[cfg(all(feature = "tls", feature = "cs101"))]
+#[tokio::test]
+async fn a_silent_peer_does_not_hold_the_ft12_tls_server() {
+    use rs_iec60870_5::cs101::{Config, Server, ServerHandler, TcpConfig, TransportType};
+    use rs_iec60870_5::net::TlsServerConfig;
+    use tokio_rustls::rustls::{self, pki_types::PrivatePkcs8KeyDer};
+
+    struct Quiet;
+    impl ServerHandler for Quiet {}
+
+    let rcgen::CertifiedKey { cert, key_pair } =
+        rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let station = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.der().clone()],
+            PrivatePkcs8KeyDer::from(key_pair.serialize_der()).into(),
+        )
+        .unwrap();
+    let server = Server::new(Quiet)
+        .with_config(Config {
+            transport: TransportType::TcpServer,
+            tcp: TcpConfig {
+                address: "127.0.0.1:0".into(),
+                connect_timeout: Some(Duration::from_millis(500)),
+                tls_server: Some(TlsServerConfig::new(Arc::new(station))),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+    let (tx, mut events) = mpsc::unbounded_channel();
+    server
+        .set_security_sink(move |event| {
+            let _ = tx.send(event);
+        })
+        .unwrap();
+    server.bind().await.unwrap();
+    let addr = server.listen_addr().unwrap();
+    server.start().unwrap();
+
+    // Connects first and never says anything.
+    let _silent = TcpStream::connect(addr).await.unwrap();
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.der().clone()).unwrap();
+    let config = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let _master = timeout(
+        Duration::from_millis(400),
+        tokio_rustls::TlsConnector::from(Arc::new(config)).connect(
+            rustls::pki_types::ServerName::try_from("127.0.0.1").unwrap(),
+            tcp,
+        ),
+    )
+    .await
+    .expect("served while the silent peer is still handshaking")
+    .unwrap();
+
+    event(&mut events, Kind::ConnAccepted).await;
+    let timed_out = event(&mut events, Kind::TlsHandshakeTo).await;
+    assert!(timed_out.peer.addr.is_some());
+    server.close();
+}

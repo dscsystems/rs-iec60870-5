@@ -587,6 +587,8 @@ impl<H: ClientHandler> Client<H> {
         if !self.is_connected() {
             return Err(Error::UseClosedConnection);
         }
+        // Tell the caller now; the protocol loop could only drop it.
+        a.marshal_binary()?;
         let mut q = self.shared.queue.lock().unwrap();
         if q.len() >= self.shared.max_queue {
             return Err(Error::SendQueueFull);

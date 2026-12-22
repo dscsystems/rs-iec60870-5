@@ -18,7 +18,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: riclolsen/go-iecp5
-          ref: 165a3539534335107cfbb4427b36f3c4a7ee1885
+          ref: 8c4c3e4fe5d4f266cc22c75047623d38fea8597b
           path: tests/interop/go-iecp5
       - uses: actions/checkout@v4
         with:

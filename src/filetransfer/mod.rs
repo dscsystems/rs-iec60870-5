@@ -104,7 +104,7 @@ fn report_failure(conn: &dyn crate::asdu::Connect, a: &crate::asdu::Asdu, error:
         Error::FileServiceUnsupported => Kind::FileUnsupported,
         Error::NoTransfer => Kind::UnsolFile,
         Error::FileNotFound | Error::TransferBusy => Kind::FileRejected,
-        Error::LengthOutOfRange => Kind::FileOversized,
+        Error::LengthOutOfRange | Error::FileTooLarge => Kind::FileOversized,
         _ => Kind::FileRejected,
     };
     crate::secevent::report(
