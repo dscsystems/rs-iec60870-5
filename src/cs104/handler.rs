@@ -79,6 +79,24 @@ pub trait ServerHandler: Send + Sync + 'static {
         Ok(())
     }
 
+    /// `C_TS_TA_1` and `C_TS_NA_1`: test command.
+    ///
+    /// The default confirms it. Override it to refuse a common address the
+    /// station does not serve:
+    ///
+    /// ```no_run
+    /// # use rs_iec60870_5::asdu::*;
+    /// # async fn h(c: &dyn Connect, pack: &Asdu) -> rs_iec60870_5::Result<()> {
+    /// if pack.common_addr() != 1 {
+    ///     return c.send(pack.reply_mirror(Cause::UNKNOWN_CA)).await;
+    /// }
+    /// c.send(pack.reply_mirror(Cause::ACTIVATION_CON)).await
+    /// # }
+    /// ```
+    async fn test_command(&self, conn: &dyn Connect, pack: &Asdu) -> Result<()> {
+        conn.send(pack.reply_mirror(Cause::ACTIVATION_CON)).await
+    }
+
     /// `C_CS_NA_1`: clock synchronization.
     async fn clock_sync(
         &self,
@@ -329,8 +347,7 @@ impl<H: ServerHandler> ServerDispatcher<H> {
                 if self.precheck_header(conn, pack, ok).await? {
                     let (ioa, _) = pack.get_test_command()?;
                     if self.precheck_ioa(conn, pack, ioa).await? {
-                        // Test commands are confirmed by the session itself.
-                        conn.send(pack.reply_mirror(Cause::ACTIVATION_CON)).await?;
+                        self.handler.test_command(conn, pack).await?;
                     }
                 }
             }
@@ -339,7 +356,7 @@ impl<H: ServerHandler> ServerDispatcher<H> {
                 if self.precheck_header(conn, pack, ok).await? {
                     let (ioa, ..) = pack.get_test_command_cp56time2a()?;
                     if self.precheck_ioa(conn, pack, ioa).await? {
-                        conn.send(pack.reply_mirror(Cause::ACTIVATION_CON)).await?;
+                        self.handler.test_command(conn, pack).await?;
                     }
                 }
             }

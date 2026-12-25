@@ -846,6 +846,70 @@ async fn the_test_command_is_c_ts_ta_1_and_is_confirmed() {
 }
 
 #[tokio::test]
+async fn the_server_handler_can_refuse_a_test_command() {
+    #[derive(Default)]
+    struct Replies(Arc<Mutex<Vec<(CommonAddr, Cause)>>>);
+
+    #[async_trait::async_trait]
+    impl ClientHandler for Replies {
+        async fn test_command(&self, _: &dyn Connect, pack: &Asdu) -> rs_iec60870_5::Result<()> {
+            let reply = (pack.common_addr(), pack.coa().cause);
+            self.0.lock().await.push(reply);
+            Ok(())
+        }
+    }
+    struct OneAddress;
+    #[async_trait::async_trait]
+    impl ServerHandler for OneAddress {
+        async fn test_command(&self, c: &dyn Connect, pack: &Asdu) -> rs_iec60870_5::Result<()> {
+            let cause = if pack.common_addr() == 1 {
+                Cause::ACTIVATION_CON
+            } else {
+                Cause::UNKNOWN_CA
+            };
+            c.send(pack.reply_mirror(cause)).await
+        }
+    }
+
+    let server = Server::new(OneAddress);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let serving = tokio::spawn({
+        let server = server.clone();
+        async move { server.serve(listener).await }
+    });
+
+    let handler = Replies::default();
+    let seen = handler.0.clone();
+    let client = Client::new(
+        handler,
+        ClientOption::new()
+            .with_server(&addr)
+            .unwrap()
+            .with_auto_reconnect(false),
+    );
+    client.start().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), client.wait_active())
+        .await
+        .unwrap();
+    for ca in [1, 2] {
+        client
+            .test_command(CauseOfTransmission::new(Cause::ACTIVATION), ca)
+            .await
+            .unwrap();
+    }
+    eventually("both replies", async || seen.lock().await.len() == 2).await;
+    assert_eq!(
+        *seen.lock().await,
+        [(1, Cause::ACTIVATION_CON), (2, Cause::UNKNOWN_CA)]
+    );
+
+    client.close();
+    server.close();
+    serving.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn a_client_without_auto_reconnect_does_not_dial_again() {
     struct Quiet;
     impl ClientHandler for Quiet {}
