@@ -338,6 +338,7 @@ impl<H: ClientHandler> Client<H> {
                 session,
                 auto_start_dt: self.option.auto_start_dt,
                 callbacks: self.callbacks(),
+                retain: None,
             };
 
             let this = Arc::clone(&self);

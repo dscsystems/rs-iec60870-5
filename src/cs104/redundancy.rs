@@ -9,7 +9,7 @@
 //! at a time. The others stand by, stopped, exchanging only test frames, until
 //! the controlling side switches over by starting one of them.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -118,6 +118,8 @@ pub(crate) struct Groups {
     mode: ServerMode,
     groups: Vec<Group>,
     buffer_size: usize,
+    /// Unconfirmed data of lost connections, by the group chosen at admission.
+    retained: HashMap<usize, VecDeque<Vec<u8>>>,
 }
 
 impl Groups {
@@ -134,7 +136,50 @@ impl Groups {
             mode,
             groups,
             buffer_size,
+            retained: HashMap::new(),
         }
+    }
+
+    /// Keep what the lost connection `from` of `group` left unconfirmed, at
+    /// most `max` ASDUs, dropping the oldest. A standby already started in a
+    /// fixed group is sent the data at once.
+    pub(crate) fn retain(
+        &mut self,
+        group: usize,
+        from: &Arc<Connection>,
+        asdus: Vec<Vec<u8>>,
+        max: usize,
+    ) {
+        let successor = self
+            .groups
+            .get(group)
+            .and_then(|g| g.active.clone())
+            .filter(|c| !Arc::ptr_eq(c, from) && c.is_active());
+        let kept = self.retained.entry(group).or_default();
+        for data in asdus {
+            let sent = successor.as_ref().is_some_and(|c| {
+                Asdu::unmarshal_binary(c.params(), &data).is_ok_and(|a| c.try_enqueue(&a).is_ok())
+            });
+            if !sent {
+                kept.push_back(data);
+            }
+        }
+        let dropped = kept.len().saturating_sub(max);
+        kept.drain(..dropped);
+        if !kept.is_empty() {
+            tracing::warn!(
+                kept = kept.len(),
+                dropped,
+                "connection lost, unconfirmed spontaneous data kept for the next one"
+            );
+        }
+    }
+
+    pub(crate) fn take_retained(&mut self, group: usize) -> Vec<Vec<u8>> {
+        self.retained
+            .remove(&group)
+            .map(Vec::from)
+            .unwrap_or_default()
     }
 
     /// Which group a master connecting from `ip` joins, or `None` when it

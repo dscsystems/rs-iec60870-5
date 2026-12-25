@@ -15,7 +15,7 @@ use tokio::sync::watch;
 use crate::asdu::{Asdu, Connect, PARAMS_WIDE, Params};
 use crate::cs104::client::ClientOption;
 use crate::cs104::config::Config;
-use crate::cs104::connection::{Callbacks, Connection, Role, RunOptions, run};
+use crate::cs104::connection::{Callbacks, Connection, Retain, Role, RunOptions, run};
 use crate::cs104::handler::{ServerDispatcher, ServerHandler};
 use crate::cs104::redundancy::{Groups, Route, ServerMode, outcome};
 use crate::error::{Error, Result};
@@ -64,6 +64,7 @@ pub struct Server<H: ServerHandler> {
     sessions: Arc<Sessions>,
     mode: ServerMode,
     event_buffer: usize,
+    retain_max: usize,
     groups: Arc<Mutex<Groups>>,
     max_connections: Option<usize>,
     shutdown: watch::Sender<bool>,
@@ -86,6 +87,7 @@ impl<H: ServerHandler> Server<H> {
             sessions: Arc::new(Sessions::default()),
             mode: ServerMode::default(),
             event_buffer: 0,
+            retain_max: 0,
             groups: Arc::new(Mutex::new(Groups::new(ServerMode::default(), 0))),
             max_connections: None,
             shutdown: watch::channel(false).0,
@@ -163,6 +165,22 @@ impl<H: ServerHandler> Server<H> {
         let s = Arc::get_mut(&mut self).expect("configure before serving");
         s.event_buffer = n;
         s.groups = Arc::new(Mutex::new(Groups::new(s.mode.clone(), n)));
+        self
+    }
+
+    /// Keep up to `max` spontaneous ASDUs a lost connection left
+    /// unconfirmed, or still queued, and send them first to the next master
+    /// that starts data transfer (IEC 60870-5-104, subclause 5.1). The oldest
+    /// are dropped first; zero, the default, keeps nothing.
+    ///
+    /// A master may then receive an event twice, but does not miss it. Replies
+    /// to commands and interrogations are not kept. The data stays within its
+    /// redundancy group; with [`ServerMode::ConnectionIsRedundancyGroup`] the
+    /// next master to start takes it, so use it there only with one
+    /// controlling station at a time.
+    pub fn with_retain_unconfirmed(mut self: Arc<Self>, max: usize) -> Arc<Self> {
+        let s = Arc::get_mut(&mut self).expect("configure before serving");
+        s.retain_max = max;
         self
     }
 
@@ -337,6 +355,13 @@ impl<H: ServerHandler> Server<H> {
             session,
             auto_start_dt: false,
             callbacks: server_callbacks(&self.handler, Some(&self.groups)),
+            retain: (self.retain_max > 0).then(|| {
+                Arc::new(GroupRetain {
+                    groups: Arc::clone(&self.groups),
+                    group,
+                    max: self.retain_max,
+                }) as Arc<dyn Retain>
+            }),
         };
 
         let sessions = Arc::clone(&self.sessions);
@@ -361,6 +386,24 @@ impl<H: ServerHandler> Server<H> {
         if !self.serving.load(Ordering::Acquire) {
             self.set_security_dispatcher(None);
         }
+    }
+}
+
+/// The retained data of one redundancy group.
+struct GroupRetain {
+    groups: Arc<Mutex<Groups>>,
+    group: usize,
+    max: usize,
+}
+
+impl Retain for GroupRetain {
+    fn keep(&self, from: &Arc<Connection>, asdus: Vec<Vec<u8>>) {
+        let mut groups = self.groups.lock().unwrap();
+        groups.retain(self.group, from, asdus, self.max);
+    }
+
+    fn take(&self) -> Vec<Vec<u8>> {
+        self.groups.lock().unwrap().take_retained(self.group)
     }
 }
 
@@ -804,6 +847,7 @@ impl<H: ServerHandler> ServerSpecial<H> {
                 session,
                 auto_start_dt: false,
                 callbacks: server_callbacks(&self.handler, None),
+                retain: None,
             };
 
             let this = Arc::clone(&self);

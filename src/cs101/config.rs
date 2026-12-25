@@ -162,7 +162,7 @@ pub const DEFAULT_LINK_ADDR_SIZE: u8 = 1;
 /// Default maximum ASDU length carried in one frame.
 pub const DEFAULT_MAX_APDU_LENGTH: u8 = 253;
 /// Default number of times an unanswered confirmed frame is repeated.
-pub const DEFAULT_MAX_REPETITIONS: u8 = 1;
+pub const DEFAULT_MAX_REPETITIONS: u8 = 3;
 
 /// IEC 60870-5-101 link-layer configuration.
 ///
@@ -200,7 +200,8 @@ pub struct Config {
     ///
     /// IEC 60870-5-2 leaves the number to the system: the frame is repeated
     /// with the same frame count bit, t₂ apart, after the first wait of t₁.
-    /// Zero means no repetition at all. Default 1.
+    /// Zero means no repetition at all. Default 3. A "link busy" NACK is an
+    /// answer: it does not use up a repetition.
     pub max_repetitions: u8,
     /// Acknowledge with the single character `E5` rather than a fixed-length
     /// frame, where the standard allows it.

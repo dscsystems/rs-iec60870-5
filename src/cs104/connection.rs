@@ -215,6 +215,18 @@ pub(crate) struct Callbacks {
     pub on_deactivated: Option<Arc<dyn Fn(Arc<Connection>) + Send + Sync>>,
 }
 
+/// When an I-frame was sent, and its ASDU when unconfirmed data is retained.
+type Unconfirmed = (Instant, Option<Vec<u8>>);
+
+/// Where a controlled station keeps the spontaneous data a lost connection
+/// left unconfirmed.
+pub(crate) trait Retain: Send + Sync {
+    /// Keep the encoded ASDUs of the ending connection `from`, oldest first.
+    fn keep(&self, from: &Arc<Connection>, asdus: Vec<Vec<u8>>);
+    /// Take what is kept, to be sent before anything else.
+    fn take(&self) -> Vec<Vec<u8>>;
+}
+
 /// Everything one connection run needs.
 pub(crate) struct RunOptions {
     pub config: Config,
@@ -224,6 +236,8 @@ pub(crate) struct RunOptions {
     /// Send `STARTDT act` as soon as the connection comes up (masters only).
     pub auto_start_dt: bool,
     pub callbacks: Callbacks,
+    /// Set by a controlled station that retains unconfirmed data.
+    pub retain: Option<Arc<dyn Retain>>,
 }
 
 /// Run one connection to completion.
@@ -372,7 +386,10 @@ pub(crate) async fn run<S, D>(
     let mut ack_no_send: u16 = 0; // outbound sequence number not yet confirmed
     let mut seq_no_rcv: u16 = 0; // sequence number of the next inbound I-frame
     let mut ack_no_rcv: u16 = 0; // inbound sequence number not yet acknowledged
-    let mut pending: VecDeque<(u16, Instant)> = VecDeque::new();
+    // Send time of every unconfirmed I-frame, and its ASDU when retaining.
+    let mut pending: VecDeque<(u16, Unconfirmed)> = VecDeque::new();
+    // Data a lost connection left unconfirmed; goes before anything queued.
+    let mut resend: VecDeque<Vec<u8>> = VecDeque::new();
 
     let mut unack_rcv_since: Option<Instant> = None;
     let mut idle_since = Instant::now();
@@ -415,7 +432,12 @@ pub(crate) async fn run<S, D>(
             _ = tx_raw.closed() => break,
             _ = &mut mac_watch => break,
 
-            asdu = rx_asdu.recv(), if may_send => {
+            asdu = async {
+                match resend.pop_front() {
+                    Some(data) => Some(data),
+                    None => rx_asdu.recv().await,
+                }
+            }, if may_send => {
                 let Some(asdu) = asdu else { break };
                 let Ok(frame) = new_i_frame(seq_no_send, seq_no_rcv, &asdu) else {
                     tracing::warn!("dropping oversized ASDU");
@@ -423,7 +445,8 @@ pub(crate) async fn run<S, D>(
                 };
                 tracing::debug!(%seq_no_send, %seq_no_rcv, "TX I-frame");
                 ack_no_rcv = seq_no_rcv;
-                pending.push_back((seq_no_send, Instant::now()));
+                let kept = opts.retain.is_some().then(|| asdu.clone());
+                pending.push_back((seq_no_send, (Instant::now(), kept)));
                 seq_no_send = (seq_no_send + 1) & SEQ_MASK;
                 // Transmitting does not restart t3: it measures how long the
                 // peer has been silent, and a station that only talks can
@@ -614,6 +637,9 @@ pub(crate) async fn run<S, D>(
                                     break;
                                 }
                                 activated_once = true;
+                                if let Some(retain) = opts.retain.as_ref() {
+                                    resend.extend(retain.take());
+                                }
                                 conn.set_active(true);
                                 if let Some(cb) = opts.callbacks.on_activated.as_ref() {
                                     cb(Arc::clone(&conn));
@@ -721,7 +747,7 @@ pub(crate) async fn run<S, D>(
 
                 // t1: the oldest unacknowledged I-frame was never confirmed.
                 if ack_no_send != seq_no_send
-                    && pending.front().is_some_and(|(_, t)| {
+                    && pending.front().is_some_and(|(_, (t, _))| {
                         now.saturating_duration_since(*t) >= cfg.send_unack_timeout1
                     })
                 {
@@ -769,6 +795,22 @@ pub(crate) async fn run<S, D>(
     drop(tx_pack);
     let _ = tokio::join!(reader_task, writer_task, dispatch_task);
 
+    // IEC 60870-5-104, subclause 5.1: what was not acknowledged is sent again
+    // on the next connection. Replies to commands and interrogations belong to
+    // this connection and are not kept.
+    if let Some(retain) = opts.retain.as_ref() {
+        rx_asdu.close();
+        let mut kept: Vec<Vec<u8>> = pending.into_iter().filter_map(|(_, (_, d))| d).collect();
+        kept.extend(resend);
+        while let Ok(data) = rx_asdu.try_recv() {
+            kept.push(data);
+        }
+        kept.retain(|d| is_spontaneous_asdu(d));
+        if !kept.is_empty() {
+            retain.keep(&conn, kept);
+        }
+    }
+
     if let Some(cb) = opts.callbacks.on_connection_lost.as_ref() {
         cb(Arc::clone(&conn));
     }
@@ -781,6 +823,11 @@ pub(crate) async fn run<S, D>(
     }
     session.note(Kind::ConnClosed, Action::Observed, "transport closed");
     tracing::debug!("connection stopped");
+}
+
+/// Whether an encoded ASDU was sent with cause of transmission spontaneous.
+pub fn is_spontaneous_asdu(data: &[u8]) -> bool {
+    data.len() > 2 && data[2] & 0x3f == 3
 }
 
 fn queue_frame(sender: &mpsc::Sender<Vec<u8>>, frame: Vec<u8>, session: &Session) -> bool {
@@ -846,11 +893,11 @@ fn bad_ack(session: &Session, nr: u16, ack: u16, next: u16) {
 ///
 /// Returns `false` when the acknowledgement is outside the window, which the
 /// standard requires to close the connection.
-fn update_ack_no_out(
+fn update_ack_no_out<T>(
     ack_no: u16,
     ack_no_send: &mut u16,
     seq_no_send: u16,
-    pending: &mut VecDeque<(u16, Instant)>,
+    pending: &mut VecDeque<(u16, T)>,
 ) -> bool {
     if ack_no == *ack_no_send {
         return true;
@@ -965,6 +1012,7 @@ mod driver_tests {
             session: Session::new(Default::default(), "iec104", "test", 0, PeerInfo::default()),
             auto_start_dt: false,
             callbacks: Callbacks::default(),
+            retain: None,
         };
         let (keep, shutdown) = watch::channel(false);
         let task = tokio::spawn(async move {

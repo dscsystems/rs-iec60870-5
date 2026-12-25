@@ -119,7 +119,7 @@ pub use config::{
     RECV_UNACK_TIMEOUT2_MIN, SEND_UNACK_LIMIT_K_MAX, SEND_UNACK_LIMIT_K_MIN,
     SEND_UNACK_TIMEOUT1_MAX, SEND_UNACK_TIMEOUT1_MIN,
 };
-pub use connection::{Connection, IoStream};
+pub use connection::{Connection, IoStream, is_spontaneous_asdu};
 pub use handler::{ClientContext, ClientHandler, ServerHandler};
 pub use redundancy::{RedundancyGroup, ServerMode};
 pub use server::{Server, ServerSpecial, Waiting, WaitingServer, waiting};

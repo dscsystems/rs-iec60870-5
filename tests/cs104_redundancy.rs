@@ -256,3 +256,44 @@ async fn by_default_every_started_master_receives_every_broadcast() {
     a.close();
     b.close();
 }
+
+#[tokio::test]
+async fn unconfirmed_data_of_a_lost_connection_is_sent_to_the_next_one() {
+    // A server that never gets an acknowledgement: the master here is a raw
+    // socket that starts data transfer and then drops the line.
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let srv = Server::new(Outstation).with_retain_unconfirmed(2);
+    let addr = listen(&srv).await;
+
+    let mut raw = tokio::net::TcpStream::connect(&addr).await.unwrap();
+    raw.write_all(&[0x68, 4, 0x07, 0, 0, 0]).await.unwrap();
+    let mut confirm = [0u8; 6];
+    raw.read_exact(&mut confirm).await.unwrap();
+    eventually("the server to publish", async || {
+        publish(&srv, 1).await.is_ok()
+    })
+    .await;
+    for ioa in [2, 3] {
+        publish(&srv, ioa).await.unwrap();
+    }
+    let mut buf = [0u8; 1];
+    raw.read_exact(&mut buf).await.unwrap();
+    drop(raw);
+    eventually("the connection to go", async || srv.session_count() == 0).await;
+
+    let (client, received) = master(&addr, true);
+    client.start().unwrap();
+    eventually("the retained data", async || {
+        received_len(&received).await == 2
+    })
+    .await;
+    // Bounded at two, the oldest dropped.
+    assert_eq!(self::received(&received).await, vec![2, 3]);
+    client.close();
+    srv.close();
+}
+
+async fn received_len(r: &Received) -> usize {
+    received(r).await.len()
+}

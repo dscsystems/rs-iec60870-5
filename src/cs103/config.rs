@@ -82,7 +82,7 @@ impl Default for Config {
             time_zone: TimeZone::Utc,
             timeout_send_link_msg: DEFAULT_TIMEOUT_SEND_LINK_MSG,
             max_send_queue_size: DEFAULT_MAX_SEND_QUEUE_SIZE,
-            max_repetitions: crate::cs101::DEFAULT_MAX_REPETITIONS,
+            max_repetitions: 1,
             auto_init: true,
         }
     }

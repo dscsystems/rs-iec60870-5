@@ -732,6 +732,10 @@ impl<H: ClientHandler> Connect for Client<H> {
     }
 }
 
+/// How often a station may answer "link busy" to the same frame before the
+/// link is given up.
+const MAX_BUSY_REPEATS: u32 = 10;
+
 /// The link state machine, owned by the protocol task.
 struct LinkState {
     security: Option<Session>,
@@ -740,6 +744,13 @@ struct LinkState {
     poll_idx: usize,
     last_sent: Option<Pending>,
     retry_count: u32,
+    /// "Link busy" NACKs received for the outstanding frame.
+    busy_count: u32,
+    /// The t1 timer is the pause before repeating after a busy NACK.
+    busy_wait: bool,
+    /// t2 and the repetition limit, cached like `t1_duration`.
+    t2_duration: Duration,
+    max_repetitions: u32,
     /// Balanced mode: the FCB expected on the peer's next FCV frame.
     fcb_expected: bool,
     /// Acknowledge the peer's frames with `E5` in balanced mode.
@@ -778,6 +789,10 @@ impl LinkState {
             poll_idx: 0,
             last_sent: None,
             retry_count: 0,
+            busy_count: 0,
+            busy_wait: false,
+            t2_duration: option.config.timeout_repeat_t2,
+            max_repetitions: u32::from(option.config.max_repetitions),
             fcb_expected: true,
             t1_at: None,
             addr_size: option.config.link_addr_size,
@@ -787,6 +802,38 @@ impl LinkState {
             t1_duration: option.config.timeout_response_t1,
             default_addr: option.default_addr(),
             out,
+        }
+    }
+
+    fn reset_retries(&mut self) {
+        self.retry_count = 0;
+        self.busy_count = 0;
+        self.busy_wait = false;
+    }
+
+    /// The station did not take the frame because its link is busy. It did
+    /// answer, so no repetition is used: the same frame (same FCB) is sent
+    /// again after t2.
+    fn on_link_busy(&mut self, addr: u16) {
+        if !self.last_sent.as_ref().is_some_and(|p| p.addr == addr) {
+            tracing::warn!(addr, "link busy with no frame outstanding");
+            return;
+        }
+        self.retry_count = 0;
+        if self.busy_count < MAX_BUSY_REPEATS {
+            self.busy_count += 1;
+            self.busy_wait = true;
+            self.t1_at = Some(Instant::now() + self.t2_duration);
+            tracing::warn!(
+                addr,
+                repeat = self.busy_count,
+                "link busy, repeating the frame"
+            );
+        } else {
+            // The running t1 ends the transaction.
+            self.busy_wait = false;
+            self.retry_count = self.max_repetitions;
+            tracing::error!(addr, "the station is still busy, giving up");
         }
     }
 
@@ -831,7 +878,7 @@ impl LinkState {
             return false;
         }
         self.last_sent = Some(Pending { frame, ctrl, addr });
-        self.retry_count = 0;
+        self.reset_retries();
         self.t1_at = Some(Instant::now() + t1);
         true
     }
@@ -908,7 +955,7 @@ impl LinkState {
                 _ => {}
             }
         }
-        self.retry_count = 0;
+        self.reset_retries();
         self.t1_at = None;
         Some(Confirmed {
             fun: p.ctrl.fun,
@@ -931,7 +978,7 @@ impl LinkState {
             sec.want_class1 = false;
             sec.busy = false;
         }
-        self.retry_count = 0;
+        self.reset_retries();
         self.t1_at = None;
     }
 
@@ -1003,8 +1050,7 @@ impl LinkState {
                 sec_fc::CONF_ACK => {
                     confirm(self);
                 }
-                // Link busy: keep the frame outstanding, t1 will repeat it.
-                sec_fc::CONF_NACK => tracing::warn!(addr, "station reports the link busy"),
+                sec_fc::CONF_NACK => self.on_link_busy(addr),
                 sec_fc::USER_DATA_NO_REP => {
                     tracing::debug!(addr, "requested data not available");
                     confirm(self);
@@ -1235,7 +1281,7 @@ impl LinkState {
             ctrl,
             addr: out.addr,
         });
-        self.retry_count = 0;
+        self.reset_retries();
         self.t1_at = Some(Instant::now() + t1);
         true
     }
@@ -1247,6 +1293,17 @@ impl LinkState {
             self.t1_at = None;
             return Ok(());
         };
+
+        if self.busy_wait {
+            // The pause after a "link busy" NACK is over.
+            self.busy_wait = false;
+            let frame = p.frame.clone();
+            if !self.write(&frame).await {
+                return Err(Error::UseClosedConnection);
+            }
+            self.t1_at = Some(Instant::now() + cfg.timeout_response_t1);
+            return Ok(());
+        }
 
         if self.retry_count < u32::from(cfg.max_repetitions) {
             self.retry_count += 1;
@@ -1262,7 +1319,7 @@ impl LinkState {
         let addr = p.addr;
         tracing::error!(station = addr, "t1 expired after the repetitions");
         self.last_sent = None;
-        self.retry_count = 0;
+        self.reset_retries();
         self.t1_at = None;
         if let Some(sec) = self.secs.get_mut(&addr) {
             sec.phase = Phase::Status;
@@ -1560,6 +1617,30 @@ mod tests {
             assert_eq!(link.on_t1_timeout(&cfg).await, Err(Error::TimeoutT1));
             assert!(rx.try_recv().is_err(), "no repetition beyond {repetitions}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_busy_nack_repeats_the_frame_without_using_a_repetition() {
+        let cfg = Config {
+            max_repetitions: 0,
+            ..Config::default()
+        };
+        let (mut link, mut rx) = primary();
+        poll_station(&mut link).await;
+        let first = rx.try_recv().unwrap();
+        let nack = Frame::Fixed {
+            control: ControlField::secondary(sec_fc::CONF_NACK, false, false),
+            link_addr: 1,
+        };
+        for _ in 0..MAX_BUSY_REPEATS {
+            link.handle_frame(&nack, false).await;
+            link.on_t1_timeout(&cfg).await.unwrap();
+            assert_eq!(rx.try_recv().unwrap(), first);
+        }
+        // One busy answer too many: the running t1 gives the station up.
+        link.handle_frame(&nack, false).await;
+        link.max_repetitions = 0;
+        assert_eq!(link.on_t1_timeout(&cfg).await, Err(Error::TimeoutT1));
     }
 
     async fn poll_station(link: &mut LinkState) {
